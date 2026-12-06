@@ -7,9 +7,9 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use sha2::{Digest, Sha256};
 
 use crate::model::{
-    Lease, LeaseStatus, NodeOverview, Priority, RequestOutcome, RequestParams, Resource,
-    ResourceAvailability, ResourceStatusView, ResourceTelemetry, ShareMode, SharedHolderView,
-    UserRecord,
+    FeedbackMessage, Lease, LeaseStatus, NodeOverview, Priority, RequestOutcome, RequestParams,
+    Resource, ResourceAvailability, ResourceStatusView, ResourceTelemetry, ShareMode,
+    SharedHolderView, UserRecord,
 };
 
 const DEFAULT_WARN_SECS: i64 = 15 * 60;
@@ -95,6 +95,14 @@ impl LeaseStore {
                 grace_ends_at     TEXT NOT NULL,
                 share_mode        TEXT NOT NULL DEFAULT 'EXCLUSIVE',
                 vram_gb           INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS feedback_messages (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform_user TEXT NOT NULL,
+                category      TEXT NOT NULL DEFAULT 'suggestion',
+                content       TEXT NOT NULL,
+                created_at    TEXT NOT NULL
             );
             "#,
         )?;
@@ -1041,6 +1049,147 @@ impl LeaseStore {
         )?;
         self.get_lease(lease_id)?
             .ok_or_else(|| anyhow!("lease vanished after renew"))
+    }
+
+    /// 调整租约时长：delta_secs >= 0 等价于续约，delta_secs < 0 则缩短到期时间（至少保留 60 秒）
+    pub fn adjust_lease_duration(
+        &self,
+        lease_id: &str,
+        delta_secs: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Lease> {
+        if delta_secs >= 0 {
+            return self.renew_lease(lease_id, delta_secs, now);
+        }
+        let lease = self
+            .get_lease(lease_id)?
+            .ok_or_else(|| anyhow!("lease not found: {lease_id}"))?;
+        if matches!(lease.status, LeaseStatus::Preempted | LeaseStatus::Released) {
+            return Err(anyhow!(
+                "lease {} cannot be adjusted in status {:?}",
+                lease_id,
+                lease.status
+            ));
+        }
+
+        let min_expires = now + Duration::seconds(60);
+        if lease.expires_at <= min_expires {
+            return Err(anyhow!(
+                "lease {lease_id} has <= 1 minute remaining; release it directly instead"
+            ));
+        }
+        let delta = Duration::try_seconds(delta_secs)
+            .ok_or_else(|| anyhow!("adjustment duration is out of range"))?;
+        let candidate = lease
+            .expires_at
+            .checked_add_signed(delta)
+            .ok_or_else(|| anyhow!("adjusted lease expiry overflows timestamp range"))?;
+        let new_expires = candidate.max(min_expires);
+        let grace_span = (lease.grace_ends_at - lease.expires_at).max(Duration::zero());
+        let new_grace = new_expires
+            .checked_add_signed(grace_span)
+            .ok_or_else(|| anyhow!("adjusted lease grace deadline overflows timestamp range"))?;
+        let next_status = if (new_expires - now).num_seconds() <= DEFAULT_WARN_SECS {
+            LeaseStatus::ExpiringSoon
+        } else {
+            LeaseStatus::Active
+        };
+
+        self.conn.execute(
+            "UPDATE leases SET status = ?2, expires_at = ?3, grace_ends_at = ?4 WHERE lease_id = ?1",
+            params![
+                lease_id,
+                next_status.as_str(),
+                new_expires.to_rfc3339(),
+                new_grace.to_rfc3339()
+            ],
+        )?;
+        self.get_lease(lease_id)?
+            .ok_or_else(|| anyhow!("lease vanished after adjust"))
+    }
+
+    pub fn add_feedback(
+        &self,
+        platform_user: &str,
+        category: &str,
+        content: &str,
+        now: DateTime<Utc>,
+    ) -> Result<FeedbackMessage> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("feedback content cannot be empty"));
+        }
+        if trimmed.chars().count() > 1000 {
+            return Err(anyhow!("feedback content exceeds 1000 characters"));
+        }
+        let norm_cat = match category.trim().to_ascii_lowercase().as_str() {
+            "bug" | "issue" => "bug",
+            "feature" | "request" => "feature",
+            _ => "suggestion",
+        };
+        self.conn.execute(
+            "INSERT INTO feedback_messages (platform_user, category, content, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![platform_user, norm_cat, trimmed, now.to_rfc3339()],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(FeedbackMessage {
+            id,
+            platform_user: platform_user.to_string(),
+            category: norm_cat.to_string(),
+            content: trimmed.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_feedback(&self, limit: usize) -> Result<Vec<FeedbackMessage>> {
+        let capped = limit.clamp(1, 200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, platform_user, category, content, created_at
+             FROM feedback_messages
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![capped], |r| {
+            let created_raw: String = r.get(4)?;
+            let created_at = DateTime::parse_from_rfc3339(&created_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok(FeedbackMessage {
+                id: r.get(0)?,
+                platform_user: r.get(1)?,
+                category: r.get(2)?,
+                content: r.get(3)?,
+                created_at,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_feedback(
+        &self,
+        id: i64,
+        requester: &str,
+        is_admin: bool,
+    ) -> Result<bool> {
+        let owner: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT platform_user FROM feedback_messages WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(owner) = owner else {
+            return Ok(false);
+        };
+        if owner != requester && !is_admin {
+            return Err(anyhow!("forbidden: not feedback author"));
+        }
+        let changed = self
+            .conn
+            .execute("DELETE FROM feedback_messages WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
     }
 
     pub fn release_lease(&self, lease_id: &str) -> Result<bool> {

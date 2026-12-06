@@ -358,3 +358,12 @@ pub struct NodeOverview {
     pub last_seen_at: Option<DateTime<Utc>>,
     pub resources: Vec<ResourceStatusView>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackMessage {
+    pub id: i64,
+    pub platform_user: String,
+    pub category: String,
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+}

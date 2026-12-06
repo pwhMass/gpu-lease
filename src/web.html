@@ -3,118 +3,441 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>gpu-lease</title>
+  <title>gpu-lease · 实验室 GPU 共享平台</title>
   <style>
     :root {
-      --bg: #0f172a; --card: #1e293b; --border: #334155;
-      --text: #f1f5f9; --muted: #94a3b8;
-      --accent: #38bdf8; --green: #22c55e; --amber: #f59e0b; --red: #ef4444; --purple: #a855f7;
+      --bg: #090e1a;
+      --bg-elev: #111827;
+      --card: #131c2e;
+      --card-inner: #0d1424;
+      --border: #23304a;
+      --border-soft: rgba(148, 163, 184, 0.14);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-strong: #2563eb;
+      --green: #22c55e;
+      --cyan: #06b6d4;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a855f7;
+      --radius: 12px;
     }
     * { box-sizing: border-box; }
     body {
-      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg); color: var(--text); line-height: 1.5;
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Roboto, sans-serif;
+      background:
+        radial-gradient(900px 420px at 10% -10%, rgba(37, 99, 235, 0.14), transparent 60%),
+        radial-gradient(700px 360px at 95% -5%, rgba(6, 182, 212, 0.10), transparent 55%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
     }
     header {
-      display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
-      padding: 16px 24px; border-bottom: 1px solid var(--border); background: #0b1220;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 24px;
+      border-bottom: 1px solid var(--border-soft);
+      background: rgba(9, 14, 26, 0.86);
+      backdrop-filter: blur(12px);
     }
-    h1 { margin: 0; font-size: 18px; display: flex; align-items: center; gap: 8px; }
-    .pill { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: #1e293b; color: var(--accent); border: 1px solid var(--border); }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 10px rgba(34, 197, 94, 0.7);
+    }
+    h1 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: 0.2px; }
+    .brand-sub { font-size: 12px; color: var(--muted); }
     .auth-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    input, select, button {
-      background: #0f172a; color: var(--text); border: 1px solid var(--border);
-      border-radius: 6px; padding: 7px 10px; font-size: 13px;
+    .user-pill {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.12);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.25);
     }
-    button { cursor: pointer; background: #1d4ed8; border-color: #2563eb; font-weight: 500; }
-    button:hover { filter: brightness(1.1); }
-    button.secondary { background: #334155; border-color: #475569; }
-    button.danger { background: #991b1b; border-color: #dc2626; }
-    button.sm { padding: 4px 8px; font-size: 12px; }
-    main { max-width: 1240px; margin: 20px auto; padding: 0 20px 40px; display: grid; gap: 20px; }
-    .grid-2 { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 20px; }
-    @media (max-width: 900px) { .grid-2 { grid-template-columns: minmax(0, 1fr); } }
+    .user-pill.err {
+      background: rgba(239, 68, 68, 0.14);
+      color: #fca5a5;
+      border-color: rgba(239, 68, 68, 0.3);
+    }
+    input, select, textarea, button {
+      background: var(--card-inner);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 11px;
+      font-size: 13px;
+      font-family: inherit;
+      transition: border-color .15s, background .15s, transform .08s, filter .15s;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.16);
+    }
+    textarea { resize: vertical; min-height: 74px; width: 100%; line-height: 1.5; }
+    button {
+      cursor: pointer;
+      background: linear-gradient(180deg, #2563eb, #1d4ed8);
+      border-color: #3b82f6;
+      font-weight: 500;
+    }
+    button:hover:not(:disabled) { filter: brightness(1.1); }
+    button:active:not(:disabled) { transform: translateY(1px); }
+    button.secondary { background: #1e293b; border-color: #334155; color: #e2e8f0; }
+    button.ghost { background: transparent; border-color: var(--border); color: var(--muted); }
+    button.ghost:hover:not(:disabled) { color: var(--text); border-color: var(--accent); }
+    button.danger { background: rgba(153, 27, 27, 0.85); border-color: #dc2626; color: #fee2e2; }
+    button.warn-btn { background: rgba(180, 83, 9, 0.28); border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }
+    button.sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+    button:disabled, input:disabled, select:disabled { opacity: .45; cursor: not-allowed; }
+
+    main {
+      max-width: 1260px;
+      margin: 20px auto;
+      padding: 0 20px 56px;
+      display: grid;
+      gap: 18px;
+    }
+
+    /* Summary strip */
+    .stats-row {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 780px) { .stats-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .stat-card {
+      background: var(--card);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius);
+      padding: 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .stat-label { font-size: 12px; color: var(--muted); }
+    .stat-val { font-size: 22px; font-weight: 700; letter-spacing: -0.3px; }
+    .stat-val.green { color: var(--green); }
+    .stat-val.accent { color: var(--accent); }
+    .stat-val.amber { color: var(--amber); }
+
+    .grid-2 { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 18px; }
+    @media (max-width: 960px) { .grid-2 { grid-template-columns: minmax(0, 1fr); } }
+
     section {
-      background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px;
-      min-width: 0; max-width: 100%;
+      background: var(--card);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      min-width: 0;
+      max-width: 100%;
     }
-    section h2 { margin: 0 0 12px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .gpu-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+    section h2 {
+      margin: 0 0 14px;
+      font-size: 15px;
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* GPU Grid */
+    .gpu-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
+      gap: 12px;
+    }
     .gpu-card {
-      background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 12px;
-      display: flex; flex-direction: column; gap: 6px; transition: border-color .15s;
+      background: var(--card-inner);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      cursor: pointer;
+      transition: border-color .15s, transform .12s, box-shadow .15s;
     }
-    .gpu-card.busy { border-color: #3b82f6; }
-    .gpu-card.shared { border-color: #06b6d4; }
-    .gpu-card.unreg { border-color: var(--amber); }
-    .gpu-card.spot { border-color: var(--purple); }
-    .gpu-card.free { border-color: #166534; }
-    .vram-bar { height: 4px; width: 100%; background: #1e293b; border-radius: 999px; overflow: hidden; margin-top: 2px; }
-    .vram-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width .2s; }
+    .gpu-card:hover:not(.offline) {
+      border-color: rgba(56, 189, 248, 0.55);
+      transform: translateY(-1px);
+    }
+    .gpu-card.offline { opacity: .6; cursor: default; }
+    .gpu-card.free { border-left: 3px solid var(--green); }
+    .gpu-card.shared { border-left: 3px solid var(--cyan); }
+    .gpu-card.busy { border-left: 3px solid #3b82f6; }
+    .gpu-card.unreg { border-left: 3px solid var(--amber); }
+    .gpu-card.spot { border-left: 3px solid var(--purple); }
+    .gpu-card.selected {
+      box-shadow: 0 0 0 2px var(--accent), 0 6px 20px rgba(56, 189, 248, 0.14);
+      border-color: var(--accent);
+    }
+    .card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .node-title {
+      font-weight: 600;
+      font-size: 13.5px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: #64748b; }
+    .status-dot.on { background: var(--green); box-shadow: 0 0 6px rgba(34, 197, 94, 0.65); }
+    .vram-bar {
+      height: 5px;
+      width: 100%;
+      background: #1e293b;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .vram-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width .25s; }
     .vram-fill.warn { background: var(--amber); }
     .vram-fill.high { background: var(--red); }
-    .gpu-card.selected { box-shadow: 0 0 0 2px var(--accent); border-color: var(--accent); }
-    .badge { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 600; }
-    .b-free { background: rgba(34,197,94,.15); color: var(--green); }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .b-free { background: rgba(34,197,94,.16); color: #4ade80; }
     .b-shared { background: rgba(6,182,212,.18); color: #22d3ee; }
-    .b-active { background: rgba(56,189,248,.15); color: var(--accent); }
+    .b-active { background: rgba(56,189,248,.16); color: var(--accent); }
     .b-spot { background: rgba(168,85,247,.18); color: #d8b4fe; }
-    .b-warn { background: rgba(245,158,11,.18); color: var(--amber); }
-    .b-danger { background: rgba(239,68,68,.18); color: var(--red); }
-    .b-rel { background: rgba(148,163,184,.15); color: var(--muted); }
+    .b-warn { background: rgba(245,158,11,.18); color: #fbbf24; }
+    .b-danger { background: rgba(239,68,68,.18); color: #f87171; }
+    .b-rel { background: rgba(148,163,184,.14); color: var(--muted); }
     .muted { color: var(--muted); font-size: 12px; }
-    .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 10px; }
+
+    /* Form & Chips */
+    .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-bottom: 10px; }
     .field-group { display: flex; flex-direction: column; gap: 4px; }
-    .field-label { font-size: 11px; color: var(--muted); }
+    .field-label { font-size: 11.5px; color: var(--muted); }
+    .id-picker, .quick-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
     .id-picker {
-      display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-height: 36px;
-      padding: 6px 8px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px;
+      min-height: 36px;
+      padding: 6px 8px;
+      background: var(--card-inner);
+      border: 1px solid var(--border);
+      border-radius: 8px;
       margin-bottom: 10px;
     }
-    .id-chip {
-      display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; font-size: 12px;
-      border-radius: 6px; border: 1px solid var(--border); background: #1e293b; color: var(--text);
-      cursor: pointer; user-select: none; font-weight: 500;
+    .id-chip, .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 9px;
+      font-size: 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #1a253a;
+      color: var(--text);
+      cursor: pointer;
+      user-select: none;
+      font-weight: 500;
     }
-    .id-chip:hover { border-color: var(--accent); }
-    .id-chip.active { background: rgba(56,189,248,.2); border-color: var(--accent); color: #e0f2fe; }
-    .id-chip:disabled { opacity: .45; cursor: not-allowed; }
-    input:disabled, select:disabled { opacity: .6; cursor: not-allowed; }
+    .id-chip:hover:not(:disabled), .chip:hover { border-color: var(--accent); }
+    .id-chip.active, .chip.active {
+      background: rgba(56,189,248,.2);
+      border-color: var(--accent);
+      color: #e0f2fe;
+    }
+
+    /* Tables */
     .table-wrap { width: 100%; overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); font-weight: 500; }
-    pre {
-      background: #0b1220; border: 1px solid var(--border); border-radius: 6px;
-      padding: 10px; font-size: 12px; overflow: auto; max-height: 260px; max-width: 100%;
-      margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border-soft); vertical-align: middle; }
+    th { color: var(--muted); font-weight: 500; font-size: 12px; white-space: nowrap; }
+    tbody tr:hover { background: rgba(148, 163, 184, 0.04); }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      background: rgba(148, 163, 184, 0.1);
+      padding: 2px 5px;
+      border-radius: 4px;
     }
     .btn-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+
+    /* Feedback board */
+    .fb-form { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+    .fb-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .fb-list { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; padding-right: 2px; }
+    .fb-item {
+      background: var(--card-inner);
+      border: 1px solid var(--border-soft);
+      border-radius: 9px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .fb-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .fb-content { font-size: 13.5px; white-space: pre-wrap; word-break: break-word; color: #e2e8f0; }
+
+    /* Collapsible details */
+    details {
+      background: var(--card);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius);
+      padding: 12px 18px;
+    }
+    details summary {
+      cursor: pointer;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--muted);
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    details summary::-webkit-details-marker { display: none; }
+    details[open] summary { color: var(--text); margin-bottom: 12px; }
+    pre {
+      background: #070b14;
+      border: 1px solid var(--border-soft);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+      overflow: auto;
+      max-height: 240px;
+      max-width: 100%;
+      margin: 8px 0 0;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    /* Toast */
+    .toast-box {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 50;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: 380px;
+    }
+    .toast {
+      background: #111c33;
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+      animation: fadeIn .18s ease-out;
+    }
+    .toast.ok { border-color: var(--green); }
+    .toast.err { border-color: var(--red); background: #261218; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
   </style>
 </head>
 <body>
   <header>
-    <h1>gpu-lease</h1>
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <h1>gpu-lease</h1>
+      <span class="brand-sub">实验室 GPU 共享平台</span>
+    </div>
     <div class="auth-bar">
-      <span id="whoami" class="muted">未登录</span>
-      <input id="tokenInput" type="password" placeholder="Bearer Token" style="width:210px" />
+      <span id="whoami" class="user-pill">未登录</span>
+      <input id="tokenInput" type="password" placeholder="粘贴个人 API Token" style="width:220px" onkeydown="if(event.key==='Enter')saveToken()" />
       <button onclick="saveToken()">连接</button>
       <button class="secondary" onclick="refreshAll()">刷新</button>
     </div>
   </header>
 
   <main>
+    <div class="stats-row">
+      <div class="stat-card">
+        <span class="stat-label">在线节点</span>
+        <span id="statNodes" class="stat-val">—</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">可用 GPU（空闲 / 可共享）</span>
+        <span id="statAvail" class="stat-val green">—</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">占用中（租约 / 实机）</span>
+        <span id="statBusy" class="stat-val amber">—</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">活跃租约</span>
+        <span id="statLeases" class="stat-val accent">—</span>
+      </div>
+    </div>
+
     <section>
       <h2>
-        资源
+        <span>GPU 资源总览 <span class="muted" style="font-weight:400;margin-left:6px">点击卡片快速选卡</span></span>
         <span id="lastUpdate" class="muted"></span>
       </h2>
-      <div id="gpuGrid" class="gpu-grid"><div class="muted">请先连接 Token</div></div>
+      <div id="gpuGrid" class="gpu-grid"><div class="muted">请先在右上角输入 API Token 并点击「连接」</div></div>
+    </section>
+
+    <section>
+      <h2>
+        活跃租约
+        <span class="muted" style="font-weight:400">支持按小时快捷增减（-1h / +1h）或提前释放</span>
+      </h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th><th>用户</th><th>资源</th><th>模式</th><th>任务</th><th>优先级</th><th>状态</th><th>剩余 / 到期</th><th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="leaseTable">
+            <tr><td colspan="9" class="muted">暂无活跃租约</td></tr>
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <div class="grid-2">
       <section>
-        <h2>申请租约 <button class="secondary sm" onclick="clearPin()">重置</button></h2>
+        <h2>
+          申请租约
+          <button class="ghost sm" onclick="clearPin()">重置选卡</button>
+        </h2>
         <div class="form-row">
           <div class="field-group">
             <label class="field-label" for="reqNode">节点</label>
@@ -133,12 +456,14 @@
             <input id="reqCount" type="number" min="1" value="1" />
           </div>
         </div>
+
         <div class="field-group">
-          <span class="field-label">卡号</span>
+          <span class="field-label">指定卡号</span>
           <div id="reqIdsPicker" class="id-picker">
-            <span class="muted">自动分配</span>
+            <span class="muted">自动分配（也可直接点击上方 GPU 卡片选卡）</span>
           </div>
         </div>
+
         <div class="form-row">
           <div class="field-group">
             <label class="field-label" for="reqHours">时长（小时）</label>
@@ -159,78 +484,121 @@
             </select>
           </div>
           <div class="field-group" id="reqVramGroup" style="display:none">
-            <label class="field-label" for="reqVram">显存（GB）</label>
+            <label class="field-label" for="reqVram">显存预算（GB）</label>
             <input id="reqVram" type="number" min="1" placeholder="可选" />
           </div>
         </div>
-        <div class="form-row">
-          <input id="reqTask" value="train-exp" placeholder="任务名" />
-          <button onclick="requestLease()">申请</button>
+
+        <div class="quick-chips" style="margin-bottom:10px">
+          <span class="field-label">快捷时长：</span>
+          <button type="button" class="chip" onclick="setHours(1)">1h</button>
+          <button type="button" class="chip" onclick="setHours(2)">2h</button>
+          <button type="button" class="chip" onclick="setHours(4)">4h</button>
+          <button type="button" class="chip" onclick="setHours(8)">8h</button>
+          <button type="button" class="chip" onclick="setHours(24)">24h</button>
         </div>
-        <pre id="reqOutput">—</pre>
+
+        <div class="form-row" style="grid-template-columns: minmax(0, 1fr) auto; margin-bottom: 6px;">
+          <input id="reqTask" value="train-exp" placeholder="任务名称（如 finetune-qwen）" />
+          <button onclick="requestLease()" style="padding: 8px 20px;">提交申请</button>
+        </div>
+
+        <details style="padding:8px 12px; background:var(--card-inner); margin-top:8px;">
+          <summary style="font-size:12px;">查看最近申请响应 JSON</summary>
+          <pre id="reqOutput">—</pre>
+        </details>
       </section>
 
       <section>
-        <h2>MCP <span class="muted">POST /mcp</span></h2>
-        <div class="btn-row">
-          <button class="secondary sm" onclick="callMcp('initialize', {})">initialize</button>
-          <button class="secondary sm" onclick="callMcp('tools/list', {})">tools/list</button>
-          <button class="secondary sm" onclick="callMcp('tools/call', {name:'resource_overview',arguments:{}})">overview</button>
-          <button class="secondary sm" onclick="callMcp('tools/call', {name:'resource_history',arguments:{limit:10}})">history</button>
-          <button class="sm" onclick="callMcpQuickRequest('exclusive')">独占申请</button>
-          <button class="sm" onclick="callMcpQuickRequest('shared')">共享申请</button>
+        <h2>
+          留言板 · 优化建议
+          <span id="fbCount" class="muted">0 条</span>
+        </h2>
+        <div class="fb-form">
+          <textarea id="fbContent" maxlength="1000" placeholder="使用中遇到问题，或希望新增什么功能/体验优化，欢迎随时留言…（Ctrl+Enter 快速发布）" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter')submitFeedback()"></textarea>
+          <div class="fb-toolbar">
+            <div class="btn-row">
+              <select id="fbCategory">
+                <option value="suggestion">💡 优化建议</option>
+                <option value="feature">✨ 功能需求</option>
+                <option value="bug">🐛 问题反馈</option>
+              </select>
+              <span class="muted">最多 1000 字</span>
+            </div>
+            <button onclick="submitFeedback()">发布留言</button>
+          </div>
         </div>
-        <pre id="mcpOutput">—</pre>
+        <div id="fbList" class="fb-list">
+          <div class="muted">暂无留言，欢迎留下第一条建议</div>
+        </div>
       </section>
     </div>
-
-    <section>
-      <h2>活跃租约</h2>
-      <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>ID</th><th>用户</th><th>资源</th><th>模式</th><th>任务</th><th>优先级</th><th>状态</th><th>到期</th><th>操作</th>
-          </tr>
-        </thead>
-        <tbody id="leaseTable">
-          <tr><td colspan="9" class="muted">暂无数据</td></tr>
-        </tbody>
-      </table>
-      </div>
-    </section>
 
     <section>
       <h2>
         租约历史
         <div class="btn-row">
-          <input id="histUser" placeholder="用户" style="width:120px" />
-          <select id="histNode" onchange="loadHistory()" style="min-width:160px">
+          <input id="histUser" placeholder="按用户筛选" style="width:120px" onkeydown="if(event.key==='Enter')loadHistory()" />
+          <select id="histNode" onchange="loadHistory()" style="min-width:150px">
             <option value="">全部节点</option>
           </select>
           <button class="secondary sm" onclick="loadHistory()">查询</button>
         </div>
       </h2>
       <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>时间</th><th>ID</th><th>用户</th><th>资源</th><th>模式</th><th>任务</th><th>优先级</th><th>状态</th>
-          </tr>
-        </thead>
-        <tbody id="historyTable">
-          <tr><td colspan="8" class="muted">暂无记录</td></tr>
-        </tbody>
-      </table>
+        <table>
+          <thead>
+            <tr>
+              <th>时间</th><th>ID</th><th>用户</th><th>资源</th><th>模式</th><th>任务</th><th>优先级</th><th>状态</th>
+            </tr>
+          </thead>
+          <tbody id="historyTable">
+            <tr><td colspan="8" class="muted">暂无记录</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
+
+    <details>
+      <summary>
+        <span>开发者工具 · MCP 调试台</span>
+        <span class="muted">POST /mcp</span>
+      </summary>
+      <div class="btn-row">
+        <button class="secondary sm" onclick="callMcp('initialize', {})">initialize</button>
+        <button class="secondary sm" onclick="callMcp('tools/list', {})">tools/list</button>
+        <button class="secondary sm" onclick="callMcp('tools/call', {name:'resource_overview',arguments:{}})">overview</button>
+        <button class="secondary sm" onclick="callMcp('tools/call', {name:'resource_history',arguments:{limit:10}})">history</button>
+        <button class="sm" onclick="callMcpQuickRequest('exclusive')">独占申请测试</button>
+        <button class="sm" onclick="callMcpQuickRequest('shared')">共享申请测试</button>
+      </div>
+      <pre id="mcpOutput">—</pre>
+    </details>
   </main>
+
+  <div id="toastBox" class="toast-box"></div>
 
   <script>
     const tokenEl = document.getElementById('tokenInput');
     tokenEl.value = localStorage.getItem('gpu_lease_token') || '';
     let latestNodes = [];
     let selectedResourceIds = new Set();
+    let currentUser = null;
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    function toast(msg, kind = 'info') {
+      const box = document.getElementById('toastBox');
+      const el = document.createElement('div');
+      el.className = 'toast ' + (kind === 'ok' ? 'ok' : (kind === 'err' ? 'err' : ''));
+      el.textContent = msg;
+      box.appendChild(el);
+      setTimeout(() => el.remove(), 3600);
+    }
 
     function headers() {
       return { 'Authorization': 'Bearer ' + tokenEl.value.trim(), 'Content-Type': 'application/json' };
@@ -239,6 +607,20 @@
     async function saveToken() {
       localStorage.setItem('gpu_lease_token', tokenEl.value.trim());
       await refreshAll();
+    }
+
+    function setHours(h) {
+      document.getElementById('reqHours').value = h;
+    }
+
+    function formatRemaining(iso) {
+      const diffMs = new Date(iso).getTime() - Date.now();
+      if (diffMs <= 0) return '已到期';
+      const mins = Math.floor(diffMs / 60000);
+      const hrs = Math.floor(mins / 60);
+      const remM = mins % 60;
+      if (hrs > 0) return `剩 ${hrs}h ${remM}m`;
+      return `剩 ${Math.max(1, remM)}m`;
     }
 
     function syncSelectors(nodes) {
@@ -261,20 +643,20 @@
       reqNodeEl.innerHTML = '<option value="">自动分配</option>' + latestNodes.map(n => {
         const cnt = (n.resources || []).length;
         const st = n.online ? `${cnt} 卡` : '离线';
-        return `<option value="${n.node}" ${n.online ? '' : 'disabled'}>${n.node} (${st})</option>`;
+        return `<option value="${esc(n.node)}" ${n.online ? '' : 'disabled'}>${esc(n.node)} (${st})</option>`;
       }).join('');
       if (prevReqNode && latestNodes.some(n => n.node === prevReqNode)) {
         reqNodeEl.value = prevReqNode;
       }
 
       histNodeEl.innerHTML = '<option value="">全部节点</option>' + latestNodes.map(n =>
-        `<option value="${n.node}">${n.node}</option>`
+        `<option value="${esc(n.node)}">${esc(n.node)}</option>`
       ).join('');
       if (prevHistNode && latestNodes.some(n => n.node === prevHistNode)) {
         histNodeEl.value = prevHistNode;
       }
 
-      reqKindEl.innerHTML = Array.from(kinds).map(k => `<option value="${k}">${k}</option>`).join('');
+      reqKindEl.innerHTML = Array.from(kinds).map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join('');
       reqKindEl.value = kinds.has(prevKind) ? prevKind : 'gpu';
 
       renderIdPicker();
@@ -301,7 +683,7 @@
       if (!nodeName) {
         selectedResourceIds.clear();
         countEl.disabled = false;
-        picker.innerHTML = '<span class="muted">自动分配</span>';
+        picker.innerHTML = '<span class="muted">自动分配（也可直接点击上方 GPU 卡片选卡）</span>';
         updateVramPlaceholder();
         return;
       }
@@ -315,7 +697,7 @@
 
       if (!resources.length) {
         countEl.disabled = false;
-        picker.innerHTML = `<span class="muted">无可用 ${kind}</span>`;
+        picker.innerHTML = `<span class="muted">无可用 ${esc(kind)}</span>`;
         updateVramPlaceholder();
         return;
       }
@@ -324,8 +706,8 @@
         const active = selectedResourceIds.has(r.resource_id);
         const vram = (r.labels && r.labels.vram_gb) ? ` ${r.labels.vram_gb}G` : '';
         const disabled = (!nodeObj.online || r.availability === 'OFFLINE') ? 'disabled' : '';
-        return `<button type="button" class="id-chip ${active ? 'active' : ''}" onclick="toggleResourceId('${r.resource_id}')" ${disabled}>
-          ${active ? '✓ ' : ''}${r.kind}#${r.resource_id}${vram} · ${availShortText(r)}
+        return `<button type="button" class="id-chip ${active ? 'active' : ''}" onclick="toggleResourceId('${esc(r.resource_id)}')" ${disabled}>
+          ${active ? '✓ ' : ''}${esc(r.kind)}#${esc(r.resource_id)}${esc(vram)} · ${esc(availShortText(r))}
         </button>`;
       }).join('');
 
@@ -427,35 +809,69 @@
     }
 
     function statusBadge(st, prio) {
-      if (st === 'RELEASED') return '<span class="badge b-rel">RELEASED</span>';
-      if (st === 'ACTIVE' && prio === 'SPOT') return '<span class="badge b-spot">SPOT ACTIVE</span>';
-      if (st === 'ACTIVE') return '<span class="badge b-active">ACTIVE</span>';
-      if (st === 'EXPIRING_SOON') return '<span class="badge b-warn">EXPIRING_SOON</span>';
-      if (st === 'GRACE_PERIOD') return '<span class="badge b-danger">GRACE_PERIOD</span>';
-      if (st === 'PREEMPTED') return '<span class="badge b-danger">PREEMPTED</span>';
-      return `<span class="badge">${st}</span>`;
+      if (st === 'RELEASED') return '<span class="badge b-rel">已释放</span>';
+      if (st === 'ACTIVE' && prio === 'SPOT') return '<span class="badge b-spot">SPOT 活跃</span>';
+      if (st === 'ACTIVE') return '<span class="badge b-active">使用中</span>';
+      if (st === 'EXPIRING_SOON') return '<span class="badge b-warn">即将到期</span>';
+      if (st === 'GRACE_PERIOD') return '<span class="badge b-danger">宽限期</span>';
+      if (st === 'PREEMPTED') return '<span class="badge b-danger">已抢占</span>';
+      return `<span class="badge">${esc(st)}</span>`;
+    }
+
+    function feedbackCatBadge(cat) {
+      if (cat === 'bug') return '<span class="badge b-danger">🐛 问题反馈</span>';
+      if (cat === 'feature') return '<span class="badge b-spot">✨ 功能需求</span>';
+      return '<span class="badge b-active">💡 优化建议</span>';
+    }
+
+    function updateSummary(nodes, leases) {
+      const onlineNodes = nodes.filter(n => n.online).length;
+      let avail = 0;
+      let busy = 0;
+      for (const n of nodes) {
+        if (!n.online) continue;
+        for (const r of (n.resources || [])) {
+          if (r.availability === 'FREE' || r.availability === 'SHARED_AVAILABLE' || r.availability === 'PREEMPTIBLE_SPOT') {
+            avail++;
+          } else if (r.availability === 'BUSY' || r.availability === 'UNREGISTERED_BUSY') {
+            busy++;
+          }
+        }
+      }
+      document.getElementById('statNodes').textContent = `${onlineNodes} / ${nodes.length}`;
+      document.getElementById('statAvail').textContent = `${avail}`;
+      document.getElementById('statBusy').textContent = `${busy}`;
+      document.getElementById('statLeases').textContent = `${leases.length}`;
     }
 
     async function refreshAll() {
       if (!tokenEl.value.trim()) return;
+      const whoEl = document.getElementById('whoami');
       try {
         const meRes = await fetch('/api/me', { headers: headers() });
         if (!meRes.ok) {
-          document.getElementById('whoami').textContent = 'Token 无效 (401)';
+          currentUser = null;
+          whoEl.textContent = 'Token 无效 (401)';
+          whoEl.className = 'user-pill err';
           return;
         }
-        const me = await meRes.json();
-        document.getElementById('whoami').textContent = `${me.platform_user}${me.is_admin ? ' (admin)' : ''}`;
+        currentUser = await meRes.json();
+        whoEl.textContent = `${currentUser.platform_user}${currentUser.is_admin ? ' · admin' : ''}`;
+        whoEl.className = 'user-pill';
 
         const ovRes = await fetch('/api/overview', { headers: headers() });
         const ov = await ovRes.json();
-        syncSelectors(ov.nodes || []);
-        renderNodes(ov.nodes || []);
-        renderLeases(ov.active_leases || []);
-        await loadHistory();
+        const nodes = ov.nodes || [];
+        const leases = ov.active_leases || [];
+        syncSelectors(nodes);
+        updateSummary(nodes, leases);
+        renderNodes(nodes);
+        renderLeases(leases);
+        await Promise.all([loadHistory(), loadFeedback()]);
         document.getElementById('lastUpdate').textContent = '更新于 ' + new Date().toLocaleTimeString();
       } catch (e) {
-        document.getElementById('whoami').textContent = '连接失败: ' + e.message;
+        whoEl.textContent = '连接失败';
+        whoEl.className = 'user-pill err';
       }
     }
 
@@ -474,15 +890,80 @@
       }
       tbody.innerHTML = rows.map(l => `
         <tr>
-          <td class="muted">${new Date(l.created_at).toLocaleString()}</td>
-          <td><code>${l.lease_id}</code></td>
-          <td>${l.platform_user}</td>
-          <td><strong>${l.node}</strong> / ${l.kind}:[${l.resource_ids.join(',')}]</td>
+          <td class="muted">${esc(new Date(l.created_at).toLocaleString())}</td>
+          <td><code>${esc(l.lease_id)}</code></td>
+          <td>${esc(l.platform_user)}</td>
+          <td><strong>${esc(l.node)}</strong> / ${esc(l.kind)}:[${esc(l.resource_ids.join(','))}]</td>
           <td>${modeBadge(l.share_mode, l.vram_gb)}</td>
-          <td>${l.task_name}</td>
+          <td>${esc(l.task_name)}</td>
           <td>${priorityText(l.priority)}</td>
           <td>${statusBadge(l.status, l.priority)}</td>
         </tr>`).join('');
+    }
+
+    async function loadFeedback() {
+      if (!tokenEl.value.trim()) return;
+      const res = await fetch('/api/feedback?limit=50', { headers: headers() });
+      if (!res.ok) return;
+      const data = await res.json();
+      const msgs = data.messages || [];
+      document.getElementById('fbCount').textContent = `${msgs.length} 条`;
+      const list = document.getElementById('fbList');
+      if (!msgs.length) {
+        list.innerHTML = '<div class="muted">暂无留言，欢迎留下第一条建议</div>';
+        return;
+      }
+      list.innerHTML = msgs.map(m => {
+        const canDel = currentUser && (currentUser.is_admin || currentUser.platform_user === m.platform_user);
+        return `
+          <div class="fb-item">
+            <div class="fb-head">
+              <div class="btn-row">
+                <strong>${esc(m.platform_user)}</strong>
+                ${feedbackCatBadge(m.category)}
+              </div>
+              <div class="btn-row">
+                <span class="muted">${esc(new Date(m.created_at).toLocaleString())}</span>
+                ${canDel ? `<button class="ghost sm" onclick="deleteFeedback(${m.id})">删除</button>` : ''}
+              </div>
+            </div>
+            <div class="fb-content">${esc(m.content)}</div>
+          </div>`;
+      }).join('');
+    }
+
+    async function submitFeedback() {
+      const contentEl = document.getElementById('fbContent');
+      const content = contentEl.value.trim();
+      if (!content) {
+        toast('请输入留言内容', 'err');
+        return;
+      }
+      const category = document.getElementById('fbCategory').value;
+      const res = await fetch('/api/feedback', {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ category, content }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast(data.error || '发布失败', 'err');
+        return;
+      }
+      contentEl.value = '';
+      toast('留言已发布，感谢建议！', 'ok');
+      await loadFeedback();
+    }
+
+    async function deleteFeedback(id) {
+      const res = await fetch(`/api/feedback/${id}`, { method: 'DELETE', headers: headers() });
+      const data = await res.json();
+      if (!res.ok) {
+        toast(data.error || '删除失败', 'err');
+        return;
+      }
+      toast('已删除留言', 'ok');
+      await loadFeedback();
     }
 
     function renderNodes(nodes) {
@@ -497,11 +978,11 @@
           let cls = 'free';
           let badge = '<span class="badge b-free">空闲</span>';
           if (!n.online || r.availability === 'OFFLINE') {
-            cls = '';
-            badge = '<span class="badge b-rel">OFFLINE</span>';
+            cls = 'offline';
+            badge = '<span class="badge b-rel">离线</span>';
           } else if (r.availability === 'SHARED_AVAILABLE') {
             cls = 'shared';
-            const vramInfo = r.total_vram_gb ? ` · ${r.allocated_vram_gb || 0}/${r.total_vram_gb}GB` : '';
+            const vramInfo = r.total_vram_gb ? ` · ${r.allocated_vram_gb || 0}/${r.total_vram_gb}G` : '';
             badge = `<span class="badge b-shared">可共享 ${r.shared_slots_used || 0}/${r.shared_slots_max || 4}${vramInfo}</span>`;
           } else if (r.availability === 'PREEMPTIBLE_SPOT') {
             cls = 'spot';
@@ -519,7 +1000,7 @@
           if (isSel) cls += ' selected';
           const model = (r.labels && r.labels.model) || r.kind;
           const vram = (r.labels && r.labels.vram_gb) ? `${r.labels.vram_gb} GB` : '';
-          let holderText = n.online ? '空闲' : '离线';
+          let holderText = n.online ? '当前空闲，可随时申请' : '节点离线';
           if (r.active_holders && r.active_holders.length) {
             holderText = r.active_holders.map(h => {
               const mv = h.share_mode === 'SHARED' ? (h.vram_gb ? `共享${h.vram_gb}G` : '共享') : '独占';
@@ -528,7 +1009,7 @@
           } else if (r.held_by) {
             holderText = `${r.held_by}${r.task_name ? ` (${r.task_name})` : ''}`;
           } else if (r.telemetry && r.telemetry.processes && r.telemetry.processes.length) {
-            holderText = '未登记: ' + r.telemetry.processes.map(p =>
+            holderText = '未登记进程: ' + r.telemetry.processes.map(p =>
               `${p.user || 'pid:' + p.pid} · ${p.process_name} (${formatMib(p.used_mem_mib)})`
             ).join(' / ');
           }
@@ -537,27 +1018,26 @@
             const pct = Math.min(100, Math.round((r.telemetry.mem_used_mib * 100) / r.telemetry.mem_total_mib));
             const fillCls = pct >= 85 ? 'high' : (pct >= 50 ? 'warn' : '');
             telHtml = `
-              <div class="muted">实机 ${formatMib(r.telemetry.mem_used_mib)} / ${formatMib(r.telemetry.mem_total_mib)} · GPU ${r.telemetry.gpu_util_pct}%</div>
+              <div class="muted" style="display:flex;justify-content:space-between;">
+                <span>显存 ${formatMib(r.telemetry.mem_used_mib)} / ${formatMib(r.telemetry.mem_total_mib)}</span>
+                <span>GPU ${r.telemetry.gpu_util_pct}%</span>
+              </div>
               <div class="vram-bar"><div class="vram-fill ${fillCls}" style="width:${pct}%"></div></div>`;
           }
+          const onClickAttr = n.online ? `onclick="pinResource('${esc(n.node)}','${esc(r.kind)}','${esc(r.resource_id)}')"` : '';
           cards.push(`
-            <div class="gpu-card ${cls}">
-              <div style="display:flex;justify-content:space-between;align-items:center">
-                <strong>${n.online ? '🟢' : '⚪'} ${n.node} · ${r.kind}#${r.resource_id}</strong>
+            <div class="gpu-card ${cls}" ${onClickAttr}>
+              <div class="card-top">
+                <span class="node-title"><span class="status-dot ${n.online ? 'on' : ''}"></span>${esc(n.node)} · ${esc(r.kind)}#${esc(r.resource_id)}</span>
                 ${badge}
               </div>
-              <div class="muted">${model} ${vram} · ${r.topo_group}</div>
+              <div class="muted">${esc(model)} ${esc(vram)} · ${esc(r.topo_group)}</div>
               ${telHtml}
-              <div class="muted">${holderText}</div>
-              <div style="margin-top:4px">
-                <button class="secondary sm" onclick="pinResource('${n.node}','${r.kind}','${r.resource_id}')" ${n.online ? '' : 'disabled'}>
-                  ${isSel ? '✓ 已选' : '选中'}
-                </button>
-              </div>
+              <div class="muted" style="overflow:hidden;text-overflow:ellipsis;">${esc(holderText)}</div>
             </div>`);
         }
       }
-      grid.innerHTML = cards.length ? cards.join('') : '<div class="muted">暂无节点</div>';
+      grid.innerHTML = cards.length ? cards.join('') : '<div class="muted">暂无已接入节点</div>';
     }
 
     function renderLeases(leases) {
@@ -566,21 +1046,29 @@
         tbody.innerHTML = '<tr><td colspan="9" class="muted">暂无活跃租约</td></tr>';
         return;
       }
-      tbody.innerHTML = leases.map(l => `
-        <tr>
-          <td><code>${l.lease_id}</code></td>
-          <td>${l.platform_user}</td>
-          <td><strong>${l.node}</strong> / ${l.kind}:[${l.resource_ids.join(',')}]</td>
-          <td>${modeBadge(l.share_mode, l.vram_gb)}</td>
-          <td>${l.task_name}</td>
-          <td>${priorityText(l.priority)}</td>
-          <td>${statusBadge(l.status, l.priority)}</td>
-          <td class="muted">${new Date(l.expires_at).toLocaleTimeString()}</td>
-          <td class="btn-row">
-            <button class="secondary sm" onclick="renewLease('${l.lease_id}')">+1h</button>
-            <button class="danger sm" onclick="releaseLease('${l.lease_id}')">释放</button>
-          </td>
-        </tr>`).join('');
+      tbody.innerHTML = leases.map(l => {
+        const canAct = currentUser && (currentUser.is_admin || currentUser.platform_user === l.platform_user);
+        const actions = canAct ? `
+          <button class="warn-btn sm" onclick="adjustLease('${esc(l.lease_id)}', -1.0)" title="缩短 1 小时">-1h</button>
+          <button class="secondary sm" onclick="adjustLease('${esc(l.lease_id)}', 1.0)" title="延长 1 小时">+1h</button>
+          <button class="danger sm" onclick="releaseLease('${esc(l.lease_id)}')">释放</button>
+        ` : '<span class="muted">仅本人操作</span>';
+        return `
+          <tr>
+            <td><code>${esc(l.lease_id)}</code></td>
+            <td>${esc(l.platform_user)}</td>
+            <td><strong>${esc(l.node)}</strong> / ${esc(l.kind)}:[${esc(l.resource_ids.join(','))}]</td>
+            <td>${modeBadge(l.share_mode, l.vram_gb)}</td>
+            <td>${esc(l.task_name)}</td>
+            <td>${priorityText(l.priority)}</td>
+            <td>${statusBadge(l.status, l.priority)}</td>
+            <td>
+              <div>${esc(formatRemaining(l.expires_at))}</div>
+              <div class="muted">${esc(new Date(l.expires_at).toLocaleTimeString())}</div>
+            </td>
+            <td class="btn-row">${actions}</td>
+          </tr>`;
+      }).join('');
     }
 
     async function requestLease() {
@@ -603,7 +1091,13 @@
       const res = await fetch('/api/leases/request', {
         method: 'POST', headers: headers(), body: JSON.stringify(body)
       });
-      document.getElementById('reqOutput').textContent = JSON.stringify(await res.json(), null, 2);
+      const data = await res.json();
+      document.getElementById('reqOutput').textContent = JSON.stringify(data, null, 2);
+      if (res.ok && data.granted) {
+        toast(`申请成功：${data.lease.node} [${data.lease.resource_ids.join(',')}]`, 'ok');
+      } else {
+        toast(data.message || data.error || '申请未通过', 'err');
+      }
       await refreshAll();
     }
 
@@ -636,15 +1130,27 @@
       callMcp('tools/call', { name: 'resource_request', arguments: args });
     }
 
-    async function renewLease(id) {
-      await fetch(`/api/leases/${id}/renew`, {
-        method: 'POST', headers: headers(), body: JSON.stringify({ add_hours: 1.0 })
+    async function adjustLease(id, deltaHours) {
+      const res = await fetch(`/api/leases/${id}/renew`, {
+        method: 'POST', headers: headers(), body: JSON.stringify({ add_hours: deltaHours })
       });
+      const data = await res.json();
+      if (!res.ok) {
+        toast(data.error || '调整时长失败', 'err');
+        return;
+      }
+      toast(deltaHours > 0 ? `已延长 +${deltaHours}h` : `已缩短 ${deltaHours}h`, 'ok');
       await refreshAll();
     }
 
     async function releaseLease(id) {
-      await fetch(`/api/leases/${id}/release`, { method: 'POST', headers: headers() });
+      const res = await fetch(`/api/leases/${id}/release`, { method: 'POST', headers: headers() });
+      const data = await res.json();
+      if (!res.ok) {
+        toast(data.error || '释放失败', 'err');
+        return;
+      }
+      toast('租约已释放', 'ok');
       await refreshAll();
     }
 

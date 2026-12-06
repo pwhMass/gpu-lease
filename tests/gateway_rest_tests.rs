@@ -462,3 +462,158 @@ async fn node_sync_reports_only_local_leases_and_resolves_bindings() {
         .parse::<chrono::DateTime<Utc>>()
         .is_ok());
 }
+
+#[tokio::test]
+async fn renew_supports_negative_hours_shortening_with_floor_and_status_update() {
+    let store = store();
+    seed(&store, "alpha", "gpu", "0", "a");
+    let app = build_router(AppState::new(store));
+
+    let created = post(
+        &app,
+        LEASES,
+        ALICE,
+        json!({"preferred_node":"alpha","resource_ids":["0"],"hours":3.0,"task_name":"shorten-test"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(created["granted"], true);
+    let id = created["lease"]["lease_id"].as_str().unwrap();
+    let orig_exp: chrono::DateTime<Utc> = created["lease"]["expires_at"].as_str().unwrap().parse().unwrap();
+
+    // -1h -> 约剩 2h，仍为 ACTIVE
+    let shorter = post(
+        &app,
+        &format!("/api/leases/{id}/renew"),
+        ALICE,
+        json!({"add_hours": -1.0}),
+        StatusCode::OK,
+    )
+    .await;
+    let exp1: chrono::DateTime<Utc> = shorter["expires_at"].as_str().unwrap().parse().unwrap();
+    assert_eq!((orig_exp - exp1).num_seconds(), 3600);
+    assert_eq!(shorter["status"], "ACTIVE");
+
+    // 再 -3h -> 钳制到 >= now + 60s，并转为 EXPIRING_SOON
+    let clamped = post(
+        &app,
+        &format!("/api/leases/{id}/renew"),
+        ALICE,
+        json!({"add_hours": -3.0}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(clamped["status"], "EXPIRING_SOON");
+
+    // 剩余已 <= 1min，再次 -1h 报错提示直接释放
+    let err = post(
+        &app,
+        &format!("/api/leases/{id}/renew"),
+        ALICE,
+        json!({"add_hours": -1.0}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(err["error"].as_str().unwrap().contains("release it directly"));
+}
+
+#[tokio::test]
+async fn feedback_board_supports_create_list_and_author_or_admin_delete() {
+    let app = build_router(AppState::new(store()));
+
+    // 空内容拒绝
+    let empty = post(
+        &app,
+        "/api/feedback",
+        ALICE,
+        json!({"category":"suggestion","content":"   "}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(empty["error"].as_str().unwrap().contains("empty"));
+
+    // alice 与 bob 发表留言
+    let m1 = post(
+        &app,
+        "/api/feedback",
+        ALICE,
+        json!({"category":"feature","content":"希望支持 -1h 快捷缩短时长"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let m1_id = m1["id"].as_i64().unwrap();
+    assert_eq!(m1["platform_user"], "alice");
+    assert_eq!(m1["category"], "feature");
+
+    let m2 = post(
+        &app,
+        "/api/feedback",
+        BOB,
+        json!({"category":"bug","content":"移动端按钮间距可以更宽一点"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let m2_id = m2["id"].as_i64().unwrap();
+
+    // 列表按最新倒序返回
+    let list_req = Request::builder()
+        .uri("/api/feedback?limit=10")
+        .header("authorization", ALICE)
+        .body(Body::empty())
+        .unwrap();
+    let list_res = app.clone().oneshot(list_req).await.unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_res.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let msgs = list_body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["id"], m2_id);
+    assert_eq!(msgs[1]["id"], m1_id);
+
+    // bob 删除 alice 留言 -> 403
+    let del_forbid = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/feedback/{m1_id}"))
+                .header("authorization", BOB)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_forbid.status(), StatusCode::FORBIDDEN);
+
+    // alice 删除自己的留言 -> 200
+    let del_self = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/feedback/{m1_id}"))
+                .header("authorization", ALICE)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_self.status(), StatusCode::OK);
+
+    // admin 删除 bob 的留言 -> 200
+    let del_admin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/feedback/{m2_id}"))
+                .header("authorization", ADMIN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_admin.status(), StatusCode::OK);
+}

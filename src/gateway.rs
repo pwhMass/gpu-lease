@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/leases/request", post(api_request_lease))
         .route("/api/leases/:id/renew", post(api_renew_lease))
         .route("/api/leases/:id/release", post(api_release_lease))
+        // 服务优化留言板 API
+        .route("/api/feedback", get(api_list_feedback).post(api_add_feedback))
+        .route("/api/feedback/:id", delete(api_delete_feedback))
         // 节点 Pull-only 同步接口（上报资源 + 拉取本机期望状态）
         .route("/api/node/sync", post(api_node_sync))
         // 管理员 API（用户持久化、账号绑定）
@@ -392,8 +395,93 @@ async fn api_renew_lease(
                 .into_response();
         }
     }
-    match store.renew_lease(&id, (body.add_hours * 3600.0) as i64, Utc::now()) {
+    if !body.add_hours.is_finite() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "add_hours must be a finite number"})),
+        )
+            .into_response();
+    }
+    let delta_secs = (body.add_hours * 3600.0).round() as i64;
+    let res = if body.add_hours < 0.0 {
+        store.adjust_lease_duration(&id, delta_secs, Utc::now())
+    } else {
+        store.renew_lease(&id, delta_secs, Utc::now())
+    };
+    match res {
         Ok(lease) => Json(lease).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct FeedbackQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct FeedbackCreateBody {
+    #[serde(default = "default_feedback_category")]
+    category: String,
+    content: String,
+}
+
+fn default_feedback_category() -> String {
+    "suggestion".into()
+}
+
+async fn api_list_feedback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<FeedbackQuery>,
+) -> Response {
+    if let Err(r) = authenticate(&state, &headers) {
+        return r;
+    }
+    let store = state.store.lock().expect("lock store");
+    match store.list_feedback(q.limit.unwrap_or(50)) {
+        Ok(messages) => Json(json!({"messages": messages})).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_add_feedback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<FeedbackCreateBody>,
+) -> Response {
+    let user = match authenticate(&state, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let store = state.store.lock().expect("lock store");
+    match store.add_feedback(&user.platform_user, &body.category, &body.content, Utc::now()) {
+        Ok(msg) => (StatusCode::CREATED, Json(msg)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn api_delete_feedback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let user = match authenticate(&state, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let store = state.store.lock().expect("lock store");
+    match store.delete_feedback(id, &user.platform_user, user.is_admin) {
+        Ok(deleted) => Json(json!({"id": id, "deleted": deleted})).into_response(),
+        Err(e) if e.to_string().contains("forbidden") => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
