@@ -1,0 +1,24 @@
+[Unit]
+Description=idle-llm Spot Runner (decoupled SGLang sleep/wake_up & external LLM gateway hooks)
+After=network-online.target gpu-lease-agent.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=idle-llm
+EnvironmentFile=/etc/gpu-lease/idle-llm.env
+ExecStart=/usr/local/bin/idle-llm-runner \
+  --lease-server ${GPU_LEASE_SERVER} \
+  --lease-token ${IDLE_LLM_TOKEN} \
+  --node ${GPU_LEASE_NODE_NAME} \
+  --gpu-count ${IDLE_LLM_GPU_COUNT} \
+  --lease-file /run/gpu-leases/idle-llm.json \
+  --engine-url ${SGLANG_ENGINE_URL} \
+  --gateway-on-up-cmd ${GATEWAY_ON_UP_CMD} \
+  --gateway-on-down-cmd ${GATEWAY_ON_DOWN_CMD} \
+  --retry-secs 60
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

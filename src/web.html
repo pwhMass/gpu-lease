@@ -1,0 +1,672 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>gpu-lease</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --border: #334155;
+      --text: #f1f5f9; --muted: #94a3b8;
+      --accent: #38bdf8; --green: #22c55e; --amber: #f59e0b; --red: #ef4444; --purple: #a855f7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.5;
+    }
+    header {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+      padding: 16px 24px; border-bottom: 1px solid var(--border); background: #0b1220;
+    }
+    h1 { margin: 0; font-size: 18px; display: flex; align-items: center; gap: 8px; }
+    .pill { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: #1e293b; color: var(--accent); border: 1px solid var(--border); }
+    .auth-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    input, select, button {
+      background: #0f172a; color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 7px 10px; font-size: 13px;
+    }
+    button { cursor: pointer; background: #1d4ed8; border-color: #2563eb; font-weight: 500; }
+    button:hover { filter: brightness(1.1); }
+    button.secondary { background: #334155; border-color: #475569; }
+    button.danger { background: #991b1b; border-color: #dc2626; }
+    button.sm { padding: 4px 8px; font-size: 12px; }
+    main { max-width: 1240px; margin: 20px auto; padding: 0 20px 40px; display: grid; gap: 20px; }
+    .grid-2 { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 20px; }
+    @media (max-width: 900px) { .grid-2 { grid-template-columns: minmax(0, 1fr); } }
+    section {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px;
+      min-width: 0; max-width: 100%;
+    }
+    section h2 { margin: 0 0 12px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .gpu-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+    .gpu-card {
+      background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+      display: flex; flex-direction: column; gap: 6px; transition: border-color .15s;
+    }
+    .gpu-card.busy { border-color: #3b82f6; }
+    .gpu-card.shared { border-color: #06b6d4; }
+    .gpu-card.unreg { border-color: var(--amber); }
+    .gpu-card.spot { border-color: var(--purple); }
+    .gpu-card.free { border-color: #166534; }
+    .vram-bar { height: 4px; width: 100%; background: #1e293b; border-radius: 999px; overflow: hidden; margin-top: 2px; }
+    .vram-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width .2s; }
+    .vram-fill.warn { background: var(--amber); }
+    .vram-fill.high { background: var(--red); }
+    .gpu-card.selected { box-shadow: 0 0 0 2px var(--accent); border-color: var(--accent); }
+    .badge { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 600; }
+    .b-free { background: rgba(34,197,94,.15); color: var(--green); }
+    .b-shared { background: rgba(6,182,212,.18); color: #22d3ee; }
+    .b-active { background: rgba(56,189,248,.15); color: var(--accent); }
+    .b-spot { background: rgba(168,85,247,.18); color: #d8b4fe; }
+    .b-warn { background: rgba(245,158,11,.18); color: var(--amber); }
+    .b-danger { background: rgba(239,68,68,.18); color: var(--red); }
+    .b-rel { background: rgba(148,163,184,.15); color: var(--muted); }
+    .muted { color: var(--muted); font-size: 12px; }
+    .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 10px; }
+    .field-group { display: flex; flex-direction: column; gap: 4px; }
+    .field-label { font-size: 11px; color: var(--muted); }
+    .id-picker {
+      display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-height: 36px;
+      padding: 6px 8px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px;
+      margin-bottom: 10px;
+    }
+    .id-chip {
+      display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; font-size: 12px;
+      border-radius: 6px; border: 1px solid var(--border); background: #1e293b; color: var(--text);
+      cursor: pointer; user-select: none; font-weight: 500;
+    }
+    .id-chip:hover { border-color: var(--accent); }
+    .id-chip.active { background: rgba(56,189,248,.2); border-color: var(--accent); color: #e0f2fe; }
+    .id-chip:disabled { opacity: .45; cursor: not-allowed; }
+    input:disabled, select:disabled { opacity: .6; cursor: not-allowed; }
+    .table-wrap { width: 100%; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 500; }
+    pre {
+      background: #0b1220; border: 1px solid var(--border); border-radius: 6px;
+      padding: 10px; font-size: 12px; overflow: auto; max-height: 260px; max-width: 100%;
+      margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+    }
+    .btn-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>gpu-lease</h1>
+    <div class="auth-bar">
+      <span id="whoami" class="muted">未登录</span>
+      <input id="tokenInput" type="password" placeholder="Bearer Token" style="width:210px" />
+      <button onclick="saveToken()">连接</button>
+      <button class="secondary" onclick="refreshAll()">刷新</button>
+    </div>
+  </header>
+
+  <main>
+    <section>
+      <h2>
+        资源
+        <span id="lastUpdate" class="muted"></span>
+      </h2>
+      <div id="gpuGrid" class="gpu-grid"><div class="muted">请先连接 Token</div></div>
+    </section>
+
+    <div class="grid-2">
+      <section>
+        <h2>申请租约 <button class="secondary sm" onclick="clearPin()">重置</button></h2>
+        <div class="form-row">
+          <div class="field-group">
+            <label class="field-label" for="reqNode">节点</label>
+            <select id="reqNode" onchange="onNodeChange()">
+              <option value="">自动分配</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="reqKind">类型</label>
+            <select id="reqKind" onchange="onKindChange()">
+              <option value="gpu">gpu</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="reqCount">数量</label>
+            <input id="reqCount" type="number" min="1" value="1" />
+          </div>
+        </div>
+        <div class="field-group">
+          <span class="field-label">卡号</span>
+          <div id="reqIdsPicker" class="id-picker">
+            <span class="muted">自动分配</span>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field-group">
+            <label class="field-label" for="reqHours">时长（小时）</label>
+            <input id="reqHours" type="number" step="0.5" min="0.5" value="2" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="reqPriority">优先级</label>
+            <select id="reqPriority">
+              <option value="normal">正常</option>
+              <option value="spot">闲置可让出</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="reqShareMode">模式</label>
+            <select id="reqShareMode" onchange="toggleVramInput()">
+              <option value="exclusive">独占</option>
+              <option value="shared">共享</option>
+            </select>
+          </div>
+          <div class="field-group" id="reqVramGroup" style="display:none">
+            <label class="field-label" for="reqVram">显存（GB）</label>
+            <input id="reqVram" type="number" min="1" placeholder="可选" />
+          </div>
+        </div>
+        <div class="form-row">
+          <input id="reqTask" value="train-exp" placeholder="任务名" />
+          <button onclick="requestLease()">申请</button>
+        </div>
+        <pre id="reqOutput">—</pre>
+      </section>
+
+      <section>
+        <h2>MCP <span class="muted">POST /mcp</span></h2>
+        <div class="btn-row">
+          <button class="secondary sm" onclick="callMcp('initialize', {})">initialize</button>
+          <button class="secondary sm" onclick="callMcp('tools/list', {})">tools/list</button>
+          <button class="secondary sm" onclick="callMcp('tools/call', {name:'resource_overview',arguments:{}})">overview</button>
+          <button class="secondary sm" onclick="callMcp('tools/call', {name:'resource_history',arguments:{limit:10}})">history</button>
+          <button class="sm" onclick="callMcpQuickRequest('exclusive')">独占申请</button>
+          <button class="sm" onclick="callMcpQuickRequest('shared')">共享申请</button>
+        </div>
+        <pre id="mcpOutput">—</pre>
+      </section>
+    </div>
+
+    <section>
+      <h2>活跃租约</h2>
+      <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th><th>用户</th><th>资源</th><th>模式</th><th>任务</th><th>优先级</th><th>状态</th><th>到期</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="leaseTable">
+          <tr><td colspan="9" class="muted">暂无数据</td></tr>
+        </tbody>
+      </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>
+        租约历史
+        <div class="btn-row">
+          <input id="histUser" placeholder="用户" style="width:120px" />
+          <select id="histNode" onchange="loadHistory()" style="min-width:160px">
+            <option value="">全部节点</option>
+          </select>
+          <button class="secondary sm" onclick="loadHistory()">查询</button>
+        </div>
+      </h2>
+      <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>时间</th><th>ID</th><th>用户</th><th>资源</th><th>模式</th><th>任务</th><th>优先级</th><th>状态</th>
+          </tr>
+        </thead>
+        <tbody id="historyTable">
+          <tr><td colspan="8" class="muted">暂无记录</td></tr>
+        </tbody>
+      </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const tokenEl = document.getElementById('tokenInput');
+    tokenEl.value = localStorage.getItem('gpu_lease_token') || '';
+    let latestNodes = [];
+    let selectedResourceIds = new Set();
+
+    function headers() {
+      return { 'Authorization': 'Bearer ' + tokenEl.value.trim(), 'Content-Type': 'application/json' };
+    }
+
+    async function saveToken() {
+      localStorage.setItem('gpu_lease_token', tokenEl.value.trim());
+      await refreshAll();
+    }
+
+    function syncSelectors(nodes) {
+      latestNodes = nodes || [];
+      const reqNodeEl = document.getElementById('reqNode');
+      const histNodeEl = document.getElementById('histNode');
+      const reqKindEl = document.getElementById('reqKind');
+
+      const prevReqNode = reqNodeEl.value;
+      const prevHistNode = histNodeEl.value;
+      const prevKind = reqKindEl.value || 'gpu';
+
+      const kinds = new Set(['gpu']);
+      for (const n of latestNodes) {
+        for (const r of (n.resources || [])) {
+          if (r.kind) kinds.add(r.kind);
+        }
+      }
+
+      reqNodeEl.innerHTML = '<option value="">自动分配</option>' + latestNodes.map(n => {
+        const cnt = (n.resources || []).length;
+        const st = n.online ? `${cnt} 卡` : '离线';
+        return `<option value="${n.node}" ${n.online ? '' : 'disabled'}>${n.node} (${st})</option>`;
+      }).join('');
+      if (prevReqNode && latestNodes.some(n => n.node === prevReqNode)) {
+        reqNodeEl.value = prevReqNode;
+      }
+
+      histNodeEl.innerHTML = '<option value="">全部节点</option>' + latestNodes.map(n =>
+        `<option value="${n.node}">${n.node}</option>`
+      ).join('');
+      if (prevHistNode && latestNodes.some(n => n.node === prevHistNode)) {
+        histNodeEl.value = prevHistNode;
+      }
+
+      reqKindEl.innerHTML = Array.from(kinds).map(k => `<option value="${k}">${k}</option>`).join('');
+      reqKindEl.value = kinds.has(prevKind) ? prevKind : 'gpu';
+
+      renderIdPicker();
+    }
+
+    function availShortText(r) {
+      if (r.availability === 'OFFLINE') return '离线';
+      if (r.availability === 'FREE') return '空闲';
+      if (r.availability === 'SHARED_AVAILABLE') {
+        const rem = r.total_vram_gb ? ` 剩${Math.max(0, r.total_vram_gb - (r.allocated_vram_gb || 0))}G` : '';
+        return `可共享 ${r.shared_slots_used || 0}/${r.shared_slots_max || 4}${rem}`;
+      }
+      if (r.availability === 'PREEMPTIBLE_SPOT') return '闲置';
+      if (r.availability === 'UNREGISTERED_BUSY') return '实机占用';
+      return r.share_mode === 'SHARED' ? '共享满' : '独占中';
+    }
+
+    function renderIdPicker() {
+      const nodeName = document.getElementById('reqNode').value;
+      const kind = document.getElementById('reqKind').value || 'gpu';
+      const picker = document.getElementById('reqIdsPicker');
+      const countEl = document.getElementById('reqCount');
+
+      if (!nodeName) {
+        selectedResourceIds.clear();
+        countEl.disabled = false;
+        picker.innerHTML = '<span class="muted">自动分配</span>';
+        updateVramPlaceholder();
+        return;
+      }
+
+      const nodeObj = latestNodes.find(n => n.node === nodeName);
+      const resources = (nodeObj && nodeObj.resources || []).filter(r => r.kind === kind);
+      const validIds = new Set(resources.map(r => r.resource_id));
+      for (const id of Array.from(selectedResourceIds)) {
+        if (!validIds.has(id)) selectedResourceIds.delete(id);
+      }
+
+      if (!resources.length) {
+        countEl.disabled = false;
+        picker.innerHTML = `<span class="muted">无可用 ${kind}</span>`;
+        updateVramPlaceholder();
+        return;
+      }
+
+      picker.innerHTML = resources.map(r => {
+        const active = selectedResourceIds.has(r.resource_id);
+        const vram = (r.labels && r.labels.vram_gb) ? ` ${r.labels.vram_gb}G` : '';
+        const disabled = (!nodeObj.online || r.availability === 'OFFLINE') ? 'disabled' : '';
+        return `<button type="button" class="id-chip ${active ? 'active' : ''}" onclick="toggleResourceId('${r.resource_id}')" ${disabled}>
+          ${active ? '✓ ' : ''}${r.kind}#${r.resource_id}${vram} · ${availShortText(r)}
+        </button>`;
+      }).join('');
+
+      if (selectedResourceIds.size > 0) {
+        countEl.value = selectedResourceIds.size;
+        countEl.disabled = true;
+      } else {
+        countEl.disabled = false;
+      }
+      updateVramPlaceholder();
+    }
+
+    function updateVramPlaceholder() {
+      const vramEl = document.getElementById('reqVram');
+      const nodeName = document.getElementById('reqNode').value;
+      const kind = document.getElementById('reqKind').value || 'gpu';
+      const nodeObj = latestNodes.find(n => n.node === nodeName);
+      const res = nodeObj && (nodeObj.resources || []).find(r => r.kind === kind && selectedResourceIds.has(r.resource_id));
+      if (res && res.labels && res.labels.vram_gb) {
+        const total = parseInt(res.labels.vram_gb, 10);
+        const used = res.allocated_vram_gb || 0;
+        if (!Number.isNaN(total) && total > 0) {
+          vramEl.placeholder = `剩余 ${Math.max(0, total - used)}/${total} GB`;
+          return;
+        }
+      }
+      vramEl.placeholder = '可选';
+    }
+
+    function onNodeChange() {
+      selectedResourceIds.clear();
+      renderIdPicker();
+      renderNodes(latestNodes);
+    }
+
+    function onKindChange() {
+      selectedResourceIds.clear();
+      renderIdPicker();
+      renderNodes(latestNodes);
+    }
+
+    function toggleResourceId(rid) {
+      if (selectedResourceIds.has(rid)) selectedResourceIds.delete(rid);
+      else selectedResourceIds.add(rid);
+      renderIdPicker();
+      renderNodes(latestNodes);
+    }
+
+    function pinResource(node, kind, rid) {
+      const reqNodeEl = document.getElementById('reqNode');
+      const reqKindEl = document.getElementById('reqKind');
+      const sameNodeAndKind = reqNodeEl.value === node && reqKindEl.value === kind;
+      reqNodeEl.value = node;
+      reqKindEl.value = kind;
+      if (sameNodeAndKind) {
+        if (selectedResourceIds.has(rid)) selectedResourceIds.delete(rid);
+        else selectedResourceIds.add(rid);
+      } else {
+        selectedResourceIds = new Set([rid]);
+      }
+      renderIdPicker();
+      renderNodes(latestNodes);
+    }
+
+    function clearPin() {
+      document.getElementById('reqNode').value = '';
+      selectedResourceIds.clear();
+      document.getElementById('reqCount').value = 1;
+      document.getElementById('reqCount').disabled = false;
+      renderIdPicker();
+      renderNodes(latestNodes);
+    }
+
+    function toggleVramInput() {
+      const isShared = document.getElementById('reqShareMode').value === 'shared';
+      document.getElementById('reqVramGroup').style.display = isShared ? '' : 'none';
+      const vramEl = document.getElementById('reqVram');
+      if (!isShared) vramEl.value = '';
+      updateVramPlaceholder();
+    }
+
+    function priorityText(prio) {
+      if (prio === 'SPOT') return '闲置可让出';
+      if (prio === 'HIGH') return '紧急';
+      return '正常';
+    }
+
+    function formatMib(mib) {
+      if (mib >= 1024) return `${(mib / 1024).toFixed(1)} GB`;
+      return `${mib} MiB`;
+    }
+
+    function modeBadge(mode, vramGb) {
+      if (mode === 'SHARED') {
+        const suffix = vramGb ? ` · ${vramGb}GB` : '';
+        return `<span class="badge b-shared">共享${suffix}</span>`;
+      }
+      return '<span class="badge b-rel">独占</span>';
+    }
+
+    function statusBadge(st, prio) {
+      if (st === 'RELEASED') return '<span class="badge b-rel">RELEASED</span>';
+      if (st === 'ACTIVE' && prio === 'SPOT') return '<span class="badge b-spot">SPOT ACTIVE</span>';
+      if (st === 'ACTIVE') return '<span class="badge b-active">ACTIVE</span>';
+      if (st === 'EXPIRING_SOON') return '<span class="badge b-warn">EXPIRING_SOON</span>';
+      if (st === 'GRACE_PERIOD') return '<span class="badge b-danger">GRACE_PERIOD</span>';
+      if (st === 'PREEMPTED') return '<span class="badge b-danger">PREEMPTED</span>';
+      return `<span class="badge">${st}</span>`;
+    }
+
+    async function refreshAll() {
+      if (!tokenEl.value.trim()) return;
+      try {
+        const meRes = await fetch('/api/me', { headers: headers() });
+        if (!meRes.ok) {
+          document.getElementById('whoami').textContent = 'Token 无效 (401)';
+          return;
+        }
+        const me = await meRes.json();
+        document.getElementById('whoami').textContent = `${me.platform_user}${me.is_admin ? ' (admin)' : ''}`;
+
+        const ovRes = await fetch('/api/overview', { headers: headers() });
+        const ov = await ovRes.json();
+        syncSelectors(ov.nodes || []);
+        renderNodes(ov.nodes || []);
+        renderLeases(ov.active_leases || []);
+        await loadHistory();
+        document.getElementById('lastUpdate').textContent = '更新于 ' + new Date().toLocaleTimeString();
+      } catch (e) {
+        document.getElementById('whoami').textContent = '连接失败: ' + e.message;
+      }
+    }
+
+    async function loadHistory() {
+      if (!tokenEl.value.trim()) return;
+      const u = encodeURIComponent(document.getElementById('histUser').value.trim());
+      const n = encodeURIComponent(document.getElementById('histNode').value.trim());
+      const res = await fetch(`/api/leases/history?user=${u}&node=${n}&limit=50`, { headers: headers() });
+      if (!res.ok) return;
+      const data = await res.json();
+      const rows = data.history || [];
+      const tbody = document.getElementById('historyTable');
+      if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="8" class="muted">暂无记录</td></tr>';
+        return;
+      }
+      tbody.innerHTML = rows.map(l => `
+        <tr>
+          <td class="muted">${new Date(l.created_at).toLocaleString()}</td>
+          <td><code>${l.lease_id}</code></td>
+          <td>${l.platform_user}</td>
+          <td><strong>${l.node}</strong> / ${l.kind}:[${l.resource_ids.join(',')}]</td>
+          <td>${modeBadge(l.share_mode, l.vram_gb)}</td>
+          <td>${l.task_name}</td>
+          <td>${priorityText(l.priority)}</td>
+          <td>${statusBadge(l.status, l.priority)}</td>
+        </tr>`).join('');
+    }
+
+    function renderNodes(nodes) {
+      const selNode = document.getElementById('reqNode').value;
+      const selKind = document.getElementById('reqKind').value || 'gpu';
+
+      const grid = document.getElementById('gpuGrid');
+      const cards = [];
+      for (const n of nodes) {
+        for (const r of (n.resources || [])) {
+          const isSel = selNode === n.node && selKind === r.kind && selectedResourceIds.has(r.resource_id);
+          let cls = 'free';
+          let badge = '<span class="badge b-free">空闲</span>';
+          if (!n.online || r.availability === 'OFFLINE') {
+            cls = '';
+            badge = '<span class="badge b-rel">OFFLINE</span>';
+          } else if (r.availability === 'SHARED_AVAILABLE') {
+            cls = 'shared';
+            const vramInfo = r.total_vram_gb ? ` · ${r.allocated_vram_gb || 0}/${r.total_vram_gb}GB` : '';
+            badge = `<span class="badge b-shared">可共享 ${r.shared_slots_used || 0}/${r.shared_slots_max || 4}${vramInfo}</span>`;
+          } else if (r.availability === 'PREEMPTIBLE_SPOT') {
+            cls = 'spot';
+            badge = '<span class="badge b-spot">闲置可让出</span>';
+          } else if (r.availability === 'UNREGISTERED_BUSY') {
+            cls = 'unreg';
+            badge = '<span class="badge b-warn">实机占用</span>';
+          } else if (r.availability === 'BUSY') {
+            cls = 'busy';
+            const busyLabel = r.share_mode === 'SHARED'
+              ? `共享已满 ${r.shared_slots_used || 0}/${r.shared_slots_max || 4}`
+              : '独占中';
+            badge = `<span class="badge b-active">${busyLabel}</span>`;
+          }
+          if (isSel) cls += ' selected';
+          const model = (r.labels && r.labels.model) || r.kind;
+          const vram = (r.labels && r.labels.vram_gb) ? `${r.labels.vram_gb} GB` : '';
+          let holderText = n.online ? '空闲' : '离线';
+          if (r.active_holders && r.active_holders.length) {
+            holderText = r.active_holders.map(h => {
+              const mv = h.share_mode === 'SHARED' ? (h.vram_gb ? `共享${h.vram_gb}G` : '共享') : '独占';
+              return `${h.held_by} · ${mv}${h.task_name ? ` (${h.task_name})` : ''}`;
+            }).join(' / ');
+          } else if (r.held_by) {
+            holderText = `${r.held_by}${r.task_name ? ` (${r.task_name})` : ''}`;
+          } else if (r.telemetry && r.telemetry.processes && r.telemetry.processes.length) {
+            holderText = '未登记: ' + r.telemetry.processes.map(p =>
+              `${p.user || 'pid:' + p.pid} · ${p.process_name} (${formatMib(p.used_mem_mib)})`
+            ).join(' / ');
+          }
+          let telHtml = '';
+          if (n.online && r.telemetry && r.telemetry.mem_total_mib > 0) {
+            const pct = Math.min(100, Math.round((r.telemetry.mem_used_mib * 100) / r.telemetry.mem_total_mib));
+            const fillCls = pct >= 85 ? 'high' : (pct >= 50 ? 'warn' : '');
+            telHtml = `
+              <div class="muted">实机 ${formatMib(r.telemetry.mem_used_mib)} / ${formatMib(r.telemetry.mem_total_mib)} · GPU ${r.telemetry.gpu_util_pct}%</div>
+              <div class="vram-bar"><div class="vram-fill ${fillCls}" style="width:${pct}%"></div></div>`;
+          }
+          cards.push(`
+            <div class="gpu-card ${cls}">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <strong>${n.online ? '🟢' : '⚪'} ${n.node} · ${r.kind}#${r.resource_id}</strong>
+                ${badge}
+              </div>
+              <div class="muted">${model} ${vram} · ${r.topo_group}</div>
+              ${telHtml}
+              <div class="muted">${holderText}</div>
+              <div style="margin-top:4px">
+                <button class="secondary sm" onclick="pinResource('${n.node}','${r.kind}','${r.resource_id}')" ${n.online ? '' : 'disabled'}>
+                  ${isSel ? '✓ 已选' : '选中'}
+                </button>
+              </div>
+            </div>`);
+        }
+      }
+      grid.innerHTML = cards.length ? cards.join('') : '<div class="muted">暂无节点</div>';
+    }
+
+    function renderLeases(leases) {
+      const tbody = document.getElementById('leaseTable');
+      if (!leases.length) {
+        tbody.innerHTML = '<tr><td colspan="9" class="muted">暂无活跃租约</td></tr>';
+        return;
+      }
+      tbody.innerHTML = leases.map(l => `
+        <tr>
+          <td><code>${l.lease_id}</code></td>
+          <td>${l.platform_user}</td>
+          <td><strong>${l.node}</strong> / ${l.kind}:[${l.resource_ids.join(',')}]</td>
+          <td>${modeBadge(l.share_mode, l.vram_gb)}</td>
+          <td>${l.task_name}</td>
+          <td>${priorityText(l.priority)}</td>
+          <td>${statusBadge(l.status, l.priority)}</td>
+          <td class="muted">${new Date(l.expires_at).toLocaleTimeString()}</td>
+          <td class="btn-row">
+            <button class="secondary sm" onclick="renewLease('${l.lease_id}')">+1h</button>
+            <button class="danger sm" onclick="releaseLease('${l.lease_id}')">释放</button>
+          </td>
+        </tr>`).join('');
+    }
+
+    async function requestLease() {
+      const node = document.getElementById('reqNode').value || null;
+      const ids = (node && selectedResourceIds.size > 0) ? Array.from(selectedResourceIds) : null;
+      const shareMode = document.getElementById('reqShareMode').value;
+      const rawVram = document.getElementById('reqVram').value.trim();
+      const vramGb = (shareMode === 'shared' && rawVram) ? parseInt(rawVram, 10) : null;
+      const body = {
+        kind: document.getElementById('reqKind').value || 'gpu',
+        count: ids ? ids.length : (parseInt(document.getElementById('reqCount').value, 10) || 1),
+        hours: parseFloat(document.getElementById('reqHours').value) || 2.0,
+        priority: document.getElementById('reqPriority').value,
+        share_mode: shareMode,
+        vram_gb: vramGb,
+        task_name: document.getElementById('reqTask').value.trim() || 'web-job',
+        preferred_node: node,
+        resource_ids: ids,
+      };
+      const res = await fetch('/api/leases/request', {
+        method: 'POST', headers: headers(), body: JSON.stringify(body)
+      });
+      document.getElementById('reqOutput').textContent = JSON.stringify(await res.json(), null, 2);
+      await refreshAll();
+    }
+
+    function callMcpQuickRequest(mode) {
+      let node = document.getElementById('reqNode').value;
+      let ids = Array.from(selectedResourceIds);
+      let kind = document.getElementById('reqKind').value || 'gpu';
+      if (!node) {
+        const onlineNode = latestNodes.find(n => n.online && n.resources && n.resources.length);
+        if (onlineNode) {
+          node = onlineNode.node;
+          kind = onlineNode.resources[0].kind || 'gpu';
+          ids = [onlineNode.resources[0].resource_id];
+        }
+      } else if (!ids.length) {
+        const nodeObj = latestNodes.find(n => n.node === node);
+        const first = nodeObj && (nodeObj.resources || []).find(r => r.kind === kind);
+        if (first) ids = [first.resource_id];
+      }
+      const args = {
+        kind,
+        count: Math.max(1, ids.length),
+        hours: 1,
+        share_mode: mode,
+        task_name: mode === 'shared' ? 'mcp-shared-test' : 'mcp-exclusive-test',
+      };
+      if (mode === 'shared') args.vram_gb = 4;
+      if (node) args.preferred_node = node;
+      if (ids.length) args.resource_ids = ids;
+      callMcp('tools/call', { name: 'resource_request', arguments: args });
+    }
+
+    async function renewLease(id) {
+      await fetch(`/api/leases/${id}/renew`, {
+        method: 'POST', headers: headers(), body: JSON.stringify({ add_hours: 1.0 })
+      });
+      await refreshAll();
+    }
+
+    async function releaseLease(id) {
+      await fetch(`/api/leases/${id}/release`, { method: 'POST', headers: headers() });
+      await refreshAll();
+    }
+
+    async function callMcp(method, params) {
+      const res = await fetch('/mcp', {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ jsonrpc: '2.0', id: Date.now(), method, params })
+      });
+      const data = await res.json();
+      if (data && data.result && Array.isArray(data.result.content) && data.result.content[0] && typeof data.result.content[0].text === 'string') {
+        try {
+          data.result.content[0].parsed = JSON.parse(data.result.content[0].text);
+          delete data.result.content[0].text;
+        } catch (_) {}
+      }
+      document.getElementById('mcpOutput').textContent = JSON.stringify(data, null, 2);
+      await refreshAll();
+    }
+
+    if (tokenEl.value.trim()) refreshAll();
+    setInterval(refreshAll, 5000);
+  </script>
+</body>
+</html>

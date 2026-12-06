@@ -1,0 +1,373 @@
+mod common;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Request, StatusCode};
+use axum::response::Response;
+use axum::Router;
+use chrono::{DateTime, Duration, Utc};
+use gpu_lease::gateway::{build_router, AppState};
+use gpu_lease::store::LeaseStore;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const ALICE: &str = "Bearer test-alice";
+const BOB: &str = "Bearer test-bob";
+const ADMIN: &str = "Bearer test-admin";
+
+fn app() -> Router {
+    let store = LeaseStore::open_in_memory().unwrap();
+    for (user, token, admin) in [
+        ("alice", "test-alice", false),
+        ("bob", "test-bob", false),
+        ("admin", "test-admin", true),
+    ] {
+        store
+            .upsert_user(user, token, admin, 4, None, Utc::now())
+            .unwrap();
+    }
+
+    for (node, kind, id) in [
+        ("alpha", "gpu", "0"),
+        ("beta", "gpu", "0"),
+        ("beta", "gpu", "1"),
+        ("beta", "npu", "0"),
+        ("stale", "gpu", "0"),
+    ] {
+        store
+            .upsert_resource(&common::resource(node, kind, id, "switch"))
+            .unwrap();
+        let heartbeat = if node == "stale" {
+            common::now()
+        } else {
+            Utc::now()
+        };
+        store.record_node_heartbeat(node, heartbeat).unwrap();
+    }
+    build_router(AppState::new(store))
+}
+
+async fn send(app: &Router, auth: Option<&str>, body: Value) -> Response {
+    let mut request = Request::post("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream");
+    if let Some(auth) = auth {
+        request = request.header(header::AUTHORIZATION, auth);
+    }
+    app.clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn read_json(response: Response, status: StatusCode) -> Value {
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    let actual = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(actual, status, "{}", String::from_utf8_lossy(&bytes));
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn rpc(app: &Router, auth: &str, method: &str, params: Value) -> Value {
+    let id = "gateway-test";
+    let response = send(
+        app,
+        Some(auth),
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params
+        }),
+    )
+    .await;
+    let envelope = read_json(response, StatusCode::OK).await;
+    assert_eq!(envelope["jsonrpc"], "2.0");
+    assert_eq!(envelope["id"], id);
+    assert_ne!(
+        envelope.get("error").is_some(),
+        envelope.get("result").is_some()
+    );
+    envelope
+}
+
+async fn call(app: &Router, auth: &str, name: &str, args: Value) -> Value {
+    let envelope = rpc(
+        app,
+        auth,
+        "tools/call",
+        json!({"name":name,"arguments":args}),
+    )
+    .await;
+    assert!(envelope.get("error").is_none(), "{envelope}");
+    let result = &envelope["result"];
+    assert_eq!(result["isError"], false);
+    assert_eq!(result["content"].as_array().unwrap().len(), 1);
+    assert_eq!(result["content"][0]["type"], "text");
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn initializes_accepts_notification_and_answers_ping() {
+    let app = app();
+    let result = rpc(
+        &app,
+        ALICE,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name":"integration test","version":"1"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        result["result"],
+        json!({
+            "protocolVersion":"2025-03-26",
+            "capabilities":{"tools":{}},
+            "serverInfo":{"name":"gpu-lease","version":env!("CARGO_PKG_VERSION")}
+        })
+    );
+    let initialized = send(
+        &app,
+        Some(ALICE),
+        json!({
+            "jsonrpc":"2.0","method":"notifications/initialized"
+        }),
+    )
+    .await;
+    assert_eq!(initialized.status(), StatusCode::ACCEPTED);
+    assert!(to_bytes(initialized.into_body(), 1024)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let ping = send(
+        &app,
+        Some(ALICE),
+        json!({"jsonrpc":"2.0","id":42,"method":"ping"}),
+    )
+    .await;
+    assert_eq!(
+        read_json(ping, StatusCode::OK).await,
+        json!({"jsonrpc":"2.0","id":42,"result":{}})
+    );
+}
+
+#[tokio::test]
+async fn lists_every_tool_with_object_input_schemas() {
+    let app = app();
+    let envelope = rpc(&app, ALICE, "tools/list", json!({})).await;
+    let tools = envelope["result"]["tools"].as_array().unwrap();
+    let mut names: Vec<_> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "resource_history",
+            "resource_overview",
+            "resource_release",
+            "resource_renew",
+            "resource_request"
+        ]
+    );
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["type"], "object");
+        assert!(tool["description"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()));
+        match tool["name"].as_str().unwrap() {
+            "resource_request" => {
+                let props = &tool["inputSchema"]["properties"];
+                assert_eq!(props["priority"]["enum"], json!(["normal", "spot"]));
+                assert_eq!(props["resource_ids"]["items"]["type"], "string");
+            }
+            "resource_renew" | "resource_release" => {
+                assert_eq!(tool["inputSchema"]["required"], json!(["lease_id"]))
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejects_bad_bearer_credentials_and_invalid_rpc_requests() {
+    let app = app();
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+    for (auth, error) in [
+        (None, "missing Authorization: Bearer <token>"),
+        (
+            Some("Basic test-alice"),
+            "missing Authorization: Bearer <token>",
+        ),
+        (Some("Bearer invalid"), "invalid token"),
+        (Some("Bearer "), "invalid token"),
+    ] {
+        let response = send(&app, auth, request.clone()).await;
+        assert_eq!(
+            read_json(response, StatusCode::UNAUTHORIZED).await,
+            json!({"error":error})
+        );
+    }
+
+    for invalid in [
+        json!({"jsonrpc":"1.0","id":1,"method":"ping"}),
+        json!({"id":1,"method":"ping"}),
+        json!({"jsonrpc":"2.0","id":[],"method":"ping"}),
+    ] {
+        let response = send(&app, Some(ALICE), invalid).await;
+        let error = read_json(response, StatusCode::OK).await;
+        assert_eq!(error["jsonrpc"], "2.0");
+        assert_eq!(error.get("id"), Some(&Value::Null));
+        assert_eq!(error["error"]["code"], -32600);
+    }
+}
+
+#[tokio::test]
+async fn rejects_unknown_methods_tools_and_invalid_argument_types() {
+    let app = app();
+    let method = rpc(&app, ALICE, "unsupported", json!({})).await;
+    assert_eq!(method["error"]["code"], -32601);
+    for params in [
+        json!({}),
+        json!({"name":"unsupported"}),
+        json!({"name":"resource_request","arguments":[]}),
+        json!({"name":"resource_request","arguments":{"count":-1}}),
+        json!({"name":"resource_request","arguments":{"resource_ids":[0]}}),
+        json!({"name":"resource_renew","arguments":{"lease_id":"x","add_hours":"1"}}),
+        json!({"name":"resource_release","arguments":{}}),
+        json!({"name":"resource_history","arguments":{"limit":"1"}}),
+        json!({"name":"resource_overview","arguments":{"kind":1}}),
+    ] {
+        let response = rpc(&app, ALICE, "tools/call", params.clone()).await;
+        assert_eq!(response["error"]["code"], -32602, "{params}: {response}");
+    }
+    let invalid_count = call(&app, ALICE, "resource_request", json!({"count":0})).await;
+    assert_eq!(invalid_count["granted"], false);
+    assert!(invalid_count["error"].as_str().unwrap().contains("count"));
+    assert_eq!(
+        call(&app, ALICE, "resource_history", json!({})).await["history"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn overview_filters_resource_kind_and_reports_online_state() {
+    let app = app();
+    let overview = call(&app, ALICE, "resource_overview", json!({"kind":"npu"})).await;
+    let nodes = overview["nodes"].as_array().unwrap();
+    let beta = nodes.iter().find(|node| node["node"] == "beta").unwrap();
+    let stale = nodes.iter().find(|node| node["node"] == "stale").unwrap();
+    assert_eq!(beta["online"], true);
+    assert_eq!(beta["resources"].as_array().unwrap().len(), 1);
+    assert_eq!(beta["resources"][0]["kind"], "npu");
+    assert_eq!(beta["resources"][0]["availability"], "FREE");
+    assert_eq!(stale["online"], false);
+    assert_eq!(stale["resources"], json!([]));
+}
+
+#[tokio::test]
+async fn exact_pinning_preempts_spot_and_replay_returns_same_lease() {
+    let app = app();
+    let spot = call(
+        &app,
+        BOB,
+        "resource_request",
+        json!({
+            "preferred_node":"beta","resource_ids":["0"],"priority":"spot"
+        }),
+    )
+    .await;
+    assert_eq!(spot["granted"], true);
+    assert_eq!(spot["lease"]["priority"], "SPOT");
+
+    let pin = json!({"preferred_node":"beta","resource_ids":["0"],"idempotency_key":"mcp-pin"});
+    let normal = call(&app, ALICE, "resource_request", pin.clone()).await;
+    assert_eq!(normal["granted"], true);
+    assert_eq!(normal["lease"]["node"], "beta");
+    assert_eq!(normal["lease"]["resource_ids"], json!(["0"]));
+    assert_eq!(normal["lease"]["platform_user"], "alice");
+    assert_eq!(
+        normal["preempted_lease_ids"],
+        json!([spot["lease"]["lease_id"]])
+    );
+    let replay = call(&app, ALICE, "resource_request", pin.clone()).await;
+    assert_eq!(replay["lease"], normal["lease"]);
+    assert_eq!(replay["preempted_lease_ids"], json!([]));
+    let collision = call(&app, BOB, "resource_request", pin).await;
+    assert_eq!(collision["granted"], false);
+    assert!(collision["lease"].is_null());
+
+    let history = call(
+        &app,
+        ALICE,
+        "resource_history",
+        json!({"user":"bob","node":"beta","kind":"gpu","limit":1}),
+    )
+    .await;
+    assert_eq!(history["history"].as_array().unwrap().len(), 1);
+    assert_eq!(history["history"][0]["status"], "PREEMPTED");
+}
+
+#[tokio::test]
+async fn lease_mutations_enforce_ownership_and_allow_administrator() {
+    let app = app();
+    let grant = call(
+        &app,
+        ALICE,
+        "resource_request",
+        json!({"task_name":"mcp lifecycle"}),
+    )
+    .await;
+    assert_eq!(grant["granted"], true);
+    let lease = &grant["lease"];
+    assert_eq!(lease["task_name"], "mcp lifecycle");
+    let id = &lease["lease_id"];
+    for tool in ["resource_renew", "resource_release"] {
+        let response = rpc(
+            &app,
+            BOB,
+            "tools/call",
+            json!({"name":tool,"arguments":{"lease_id":id}}),
+        )
+        .await;
+        assert_eq!(
+            response["error"],
+            json!({"code":-32000,"message":"not lease owner"})
+        );
+    }
+    let before = call(&app, ALICE, "resource_history", json!({"user":"alice"})).await;
+    assert_eq!(before["history"], json!([lease]));
+    let renewed = call(
+        &app,
+        ALICE,
+        "resource_renew",
+        json!({"lease_id":id,"add_hours":0.5}),
+    )
+    .await;
+    let expiry = |lease: &Value| {
+        lease["expires_at"]
+            .as_str()
+            .unwrap()
+            .parse::<DateTime<Utc>>()
+            .unwrap()
+    };
+    assert_eq!(renewed["lease_id"], *id);
+    assert_eq!(expiry(&renewed) - expiry(lease), Duration::minutes(30));
+
+    let args = json!({"lease_id":id});
+    assert_eq!(
+        call(&app, ADMIN, "resource_release", args.clone()).await["released"],
+        true
+    );
+    assert_eq!(
+        call(&app, ALICE, "resource_release", args.clone()).await["released"],
+        false
+    );
+    assert_eq!(
+        call(&app, ALICE, "resource_renew", args).await["renewed"],
+        false
+    );
+    let history = call(&app, ALICE, "resource_history", json!({"user":"alice"})).await;
+    assert_eq!(history["history"][0]["status"], "RELEASED");
+}

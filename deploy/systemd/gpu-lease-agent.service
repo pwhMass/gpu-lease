@@ -1,0 +1,24 @@
+[Unit]
+Description=gpu-lease node agent (nvidia-smi probe, systemd slice reconciler, graceful eviction)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/etc/gpu-lease/agent.env
+ExecStart=/usr/local/bin/gpu-lease-agent \
+  --server ${GPU_LEASE_SERVER} \
+  --token ${GPU_LEASE_NODE_TOKEN} \
+  --node ${GPU_LEASE_NODE_NAME} \
+  --state-dir /run/gpu-leases \
+  --mode ${GPU_LEASE_MODE} \
+  --interval-secs 5 \
+  --evict-delay-secs 5
+Restart=always
+RestartSec=3
+RuntimeDirectory=gpu-leases
+RuntimeDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

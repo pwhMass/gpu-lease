@@ -1,0 +1,464 @@
+mod common;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Request, StatusCode};
+use axum::response::Response;
+use axum::Router;
+use chrono::{Duration, Utc};
+use gpu_lease::gateway::{build_router, AppState};
+use gpu_lease::model::Priority;
+use gpu_lease::store::LeaseStore;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const ALICE: &str = "Bearer test-alice";
+const BOB: &str = "Bearer test-bob";
+const ADMIN: &str = "Bearer test-admin";
+const LEASES: &str = "/api/leases/request";
+
+fn store() -> LeaseStore {
+    let store = LeaseStore::open_in_memory().unwrap();
+    for (name, token, admin, quota) in [
+        ("alice", "test-alice", false, 1),
+        ("bob", "test-bob", false, 8),
+        ("admin", "test-admin", true, 8),
+    ] {
+        store
+            .upsert_user(name, token, admin, quota, None, Utc::now())
+            .unwrap();
+    }
+    store
+}
+
+fn seed(store: &LeaseStore, node: &str, kind: &str, id: &str, group: &str) {
+    store
+        .upsert_resource(&common::resource(node, kind, id, group))
+        .unwrap();
+    store.record_node_heartbeat(node, Utc::now()).unwrap();
+}
+
+async fn send(
+    app: &Router,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    body: Option<&str>,
+) -> Response {
+    let mut req = Request::builder().method(method).uri(path);
+    if let Some(auth) = auth {
+        req = req.header(header::AUTHORIZATION, auth);
+    }
+    if body.is_some() {
+        req = req.header(header::CONTENT_TYPE, "application/json");
+    }
+    app.clone()
+        .oneshot(
+            req.body(body.map_or_else(Body::empty, |s| Body::from(s.to_owned())))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn decode(resp: Response, status: StatusCode) -> Value {
+    let actual = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(actual, status, "{}", String::from_utf8_lossy(&bytes));
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn get(app: &Router, path: &str, auth: &str) -> Value {
+    decode(
+        send(app, "GET", path, Some(auth), None).await,
+        StatusCode::OK,
+    )
+    .await
+}
+
+async fn post(app: &Router, path: &str, auth: &str, body: Value, status: StatusCode) -> Value {
+    decode(
+        send(app, "POST", path, Some(auth), Some(&body.to_string())).await,
+        status,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn forward_auth_returns_exact_identity_contract() {
+    let app = build_router(AppState::new(store()));
+    for (auth, user, admin) in [(ALICE, "alice", false), (ADMIN, "admin", true)] {
+        let resp = send(&app, "GET", "/api/auth/verify", Some(auth), None).await;
+        assert_eq!(resp.headers().get("x-lab-user").unwrap(), user);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            decode(resp, StatusCode::OK).await,
+            json!({"ok": true, "platform_user": user, "is_admin": admin})
+        );
+    }
+
+    for (auth, error) in [
+        (None, "missing Authorization: Bearer <token>"),
+        (
+            Some("Basic test-alice"),
+            "missing Authorization: Bearer <token>",
+        ),
+        (Some("Bearer invalid"), "invalid token"),
+        (Some("Bearer "), "invalid token"),
+    ] {
+        let resp = send(&app, "GET", "/api/auth/verify", auth, None).await;
+        assert!(!resp.headers().contains_key("x-lab-user"));
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            decode(resp, StatusCode::UNAUTHORIZED).await,
+            json!({"error": error})
+        );
+    }
+}
+
+#[tokio::test]
+async fn admin_endpoints_enforce_auth_and_role() {
+    let app = build_router(AppState::new(store()));
+    for (path, body, success) in [
+        (
+            "/api/admin/users",
+            json!({"platform_user":"carol","token":"test-carol"}),
+            json!({"ok":true,"platform_user":"carol"}),
+        ),
+        (
+            "/api/admin/bindings",
+            json!({"platform_user":"carol","node":"alpha","linux_username":"local-carol"}),
+            json!({"ok":true}),
+        ),
+        (
+            "/api/node/sync",
+            json!({"node":"alpha","resources":[]}),
+            Value::Null,
+        ),
+    ] {
+        assert_eq!(
+            send(&app, "POST", path, None, Some(&body.to_string()))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+        assert_eq!(
+            post(&app, path, ALICE, body.clone(), StatusCode::FORBIDDEN).await,
+            json!({"error":"admin privilege required"})
+        );
+        let result = post(&app, path, ADMIN, body, StatusCode::OK).await;
+        if path == "/api/node/sync" {
+            assert_eq!(result["node"], "alpha");
+        } else {
+            assert_eq!(result, success);
+        }
+    }
+    assert_eq!(
+        get(&app, "/api/me", "Bearer test-carol").await["platform_user"],
+        "carol"
+    );
+}
+
+#[tokio::test]
+async fn serves_web_ui_without_credentials() {
+    let app = build_router(AppState::new(store()));
+    let resp = send(&app, "GET", "/", None, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()[header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    let html = String::from_utf8(
+        to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    for marker in ["<title>gpu-lease", "/api/overview", LEASES] {
+        assert!(html.contains(marker), "{marker}");
+    }
+}
+
+#[tokio::test]
+async fn overview_reports_card_availability_and_filters_by_kind() {
+    let mut store = store();
+    for id in ["0", "1", "2"] {
+        seed(&store, "alpha", "gpu", id, "switch");
+    }
+    seed(&store, "alpha", "npu", "0", "switch");
+    seed(&store, "stale", "gpu", "0", "switch");
+    store.record_node_heartbeat("stale", common::now()).unwrap();
+    let mut spot = common::pin("bob", "alpha", &["1"]);
+    spot.priority = Priority::Spot;
+    for req in [spot, common::pin("alice", "alpha", &["2"])] {
+        assert!(store.request_lease(&req, Utc::now()).unwrap().granted);
+    }
+    let app = build_router(AppState::new(store));
+    assert_eq!(
+        send(&app, "GET", "/api/overview", None, None)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let overview = get(&app, "/api/overview", ALICE).await;
+    assert_eq!(overview["resources"].as_array().unwrap().len(), 5);
+    assert_eq!(overview["active_leases"].as_array().unwrap().len(), 2);
+    let nodes = overview["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0]["node"], "alpha");
+    assert_eq!(nodes[0]["online"], true);
+    for (i, id, availability, holder) in [
+        (0, "0", "FREE", None),
+        (1, "1", "PREEMPTIBLE_SPOT", Some("bob")),
+        (2, "2", "BUSY", Some("alice")),
+    ] {
+        let card = &nodes[0]["resources"][i];
+        assert_eq!(card["resource_id"], id);
+        assert_eq!(card["availability"], availability);
+        assert_eq!(card.get("held_by").and_then(Value::as_str), holder);
+    }
+    assert_eq!(nodes[1]["node"], "stale");
+    assert_eq!(nodes[1]["online"], false);
+    assert_eq!(nodes[1]["resources"][0]["availability"], "OFFLINE");
+
+    let filtered = get(&app, "/api/overview?kind=npu", ALICE).await;
+    let resources = filtered["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 1);
+    assert_eq!(resources[0]["kind"], "npu");
+    assert_eq!(
+        filtered["nodes"][0]["resources"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(filtered["nodes"][1]["resources"], json!([]));
+}
+
+#[tokio::test]
+async fn auto_allocation_uses_model_and_topology_and_pinning_stays_on_node() {
+    let store = store();
+    for (id, group) in [("0", "a"), ("1", "b"), ("2", "b")] {
+        seed(&store, "alpha", "gpu", id, group);
+    }
+    let mut other = common::resource("alpha", "gpu", "3", "a");
+    other.labels.insert("model".into(), "Other model".into());
+    store.upsert_resource(&other).unwrap();
+    seed(&store, "beta", "gpu", "3", "a");
+    let app = build_router(AppState::new(store));
+
+    let auto = post(
+        &app,
+        LEASES,
+        BOB,
+        json!({"count":2,"label_selector":{"model":"example gpu"}}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(auto["granted"], true);
+    assert_eq!(auto["lease"]["node"], "alpha");
+    assert_eq!(auto["lease"]["resource_ids"], json!(["1", "2"]));
+
+    let pinned = post(
+        &app,
+        LEASES,
+        ALICE,
+        json!({"preferred_node":"beta","resource_ids":["3"],"task_name":"pinned"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(pinned["granted"], true);
+    assert_eq!(pinned["lease"]["node"], "beta");
+    assert_eq!(pinned["lease"]["resource_ids"], json!(["3"]));
+    assert_eq!(pinned["lease"]["platform_user"], "alice");
+    assert_eq!(pinned["lease"]["task_name"], "pinned");
+
+    let denied = post(
+        &app,
+        LEASES,
+        BOB,
+        json!({"preferred_node":"beta","resource_ids":["0"]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(denied["granted"], false);
+    assert!(denied["lease"].is_null());
+}
+
+#[tokio::test]
+async fn spot_preemption_replay_and_quota_preserve_one_grant() {
+    let store = store();
+    seed(&store, "alpha", "gpu", "0", "a");
+    seed(&store, "alpha", "gpu", "1", "a");
+    let app = build_router(AppState::new(store));
+    let spot = post(
+        &app,
+        LEASES,
+        BOB,
+        json!({"priority":"spot","preferred_node":"alpha","resource_ids":["0"]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(spot["lease"]["priority"], "SPOT");
+    let body =
+        json!({"preferred_node":"alpha","resource_ids":["0"],"idempotency_key":"rest-grant"});
+    let normal = post(&app, LEASES, ALICE, body.clone(), StatusCode::OK).await;
+    assert_eq!(normal["granted"], true);
+    assert_eq!(
+        normal["preempted_lease_ids"],
+        json!([spot["lease"]["lease_id"]])
+    );
+    let replay = post(&app, LEASES, ALICE, body, StatusCode::OK).await;
+    assert_eq!(replay["lease"], normal["lease"]);
+    assert_eq!(replay["preempted_lease_ids"], json!([]));
+
+    let denied = post(
+        &app,
+        LEASES,
+        ALICE,
+        json!({"preferred_node":"alpha","resource_ids":["1"]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(denied["granted"], false);
+    assert_eq!(denied["message"], "Concurrent lease quota reached");
+    assert_eq!(
+        get(&app, "/api/leases/history?user=alice", ALICE).await["history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        get(&app, "/api/leases/history?user=bob", BOB).await["history"][0]["status"],
+        "PREEMPTED"
+    );
+}
+
+#[tokio::test]
+async fn lease_requests_reject_invalid_payloads_and_offline_nodes() {
+    let store = store();
+    seed(&store, "stale", "gpu", "0", "a");
+    store.record_node_heartbeat("stale", common::now()).unwrap();
+    let app = build_router(AppState::new(store));
+
+    for (body, status) in [
+        ("{", StatusCode::BAD_REQUEST),
+        (r#"{"count":"1"}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#"{"count":0}"#, StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            send(&app, "POST", LEASES, Some(ALICE), Some(body))
+                .await
+                .status(),
+            status
+        );
+    }
+    for body in [
+        json!({}),
+        json!({"preferred_node":"stale","resource_ids":["0"]}),
+    ] {
+        let denied = post(&app, LEASES, ALICE, body, StatusCode::OK).await;
+        assert_eq!(denied["granted"], false);
+        assert!(denied["lease"].is_null());
+    }
+    assert_eq!(
+        get(&app, "/api/leases/history", ALICE).await["history"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn renewal_and_release_enforce_ownership_and_update_history() {
+    let store = store();
+    seed(&store, "alpha", "gpu", "0", "a");
+    let app = build_router(AppState::new(store));
+    let outcome = post(&app, LEASES, ALICE, json!({}), StatusCode::OK).await;
+    let lease = &outcome["lease"];
+    let id = lease["lease_id"].as_str().unwrap();
+    let renew = format!("/api/leases/{id}/renew");
+    let release = format!("/api/leases/{id}/release");
+
+    for path in [&renew, &release] {
+        assert_eq!(
+            post(&app, path, BOB, json!({}), StatusCode::FORBIDDEN).await["error"],
+            "not lease owner"
+        );
+    }
+    let renewed = post(
+        &app,
+        &renew,
+        ALICE,
+        json!({"add_hours":0.5}),
+        StatusCode::OK,
+    )
+    .await;
+    let expiry = |lease: &Value| {
+        lease["expires_at"]
+            .as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap()
+    };
+    assert_eq!(expiry(&renewed) - expiry(lease), Duration::minutes(30));
+    assert_eq!(
+        post(&app, &release, ADMIN, json!({}), StatusCode::OK).await,
+        json!({"lease_id":id,"released":true})
+    );
+    assert_eq!(
+        post(&app, &release, ALICE, json!({}), StatusCode::OK).await["released"],
+        false
+    );
+    post(&app, &renew, ALICE, json!({}), StatusCode::BAD_REQUEST).await;
+    let history = get(
+        &app,
+        "/api/leases/history?user=alice&node=alpha&kind=gpu&limit=1",
+        ALICE,
+    )
+    .await;
+    assert_eq!(history["history"][0]["lease_id"], id);
+    assert_eq!(history["history"][0]["status"], "RELEASED");
+    assert_eq!(
+        get(&app, "/api/leases/history?node=beta", ALICE).await["history"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn node_sync_reports_only_local_leases_and_resolves_bindings() {
+    let store = store();
+    store
+        .bind_user_node("alice", "alpha", "local-alice")
+        .unwrap();
+    seed(&store, "beta", "gpu", "0", "a");
+    let app = build_router(AppState::new(store));
+    let sync = json!({"node":"alpha","resources":[common::resource("alpha", "gpu", "0", "a")]});
+    assert_eq!(
+        post(&app, "/api/node/sync", ADMIN, sync.clone(), StatusCode::OK).await["active_leases"],
+        json!([])
+    );
+    let alpha = post(
+        &app,
+        LEASES,
+        ALICE,
+        json!({"preferred_node":"alpha","resource_ids":["0"]}),
+        StatusCode::OK,
+    )
+    .await;
+    let beta = post(
+        &app,
+        LEASES,
+        BOB,
+        json!({"preferred_node":"beta","resource_ids":["0"]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(beta["granted"], true);
+    let response = post(&app, "/api/node/sync", ADMIN, sync, StatusCode::OK).await;
+    assert_eq!(response["active_leases"], json!([alpha["lease"]]));
+    assert_eq!(response["linux_user_map"], json!({"alice":"local-alice"}));
+    assert!(response["server_time"]
+        .as_str()
+        .unwrap()
+        .parse::<chrono::DateTime<Utc>>()
+        .is_ok());
+}

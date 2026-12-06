@@ -1,0 +1,15 @@
+[Unit]
+Description=gpu-lease central resource scheduler & MCP server
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/gpu-lease/server.env
+ExecStart=/usr/local/bin/gpu-lease-server --db ${GPU_LEASE_DB} --listen ${GPU_LEASE_LISTEN} --tick-secs 5
+Restart=always
+RestartSec=3
+StateDirectory=gpu-lease
+
+[Install]
+WantedBy=multi-user.target
