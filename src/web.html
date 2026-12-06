@@ -446,9 +446,9 @@
             </select>
           </div>
           <div class="field-group">
-            <label class="field-label" for="reqKind">类型</label>
+            <label class="field-label" for="reqKind">GPU 型号 / 类型</label>
             <select id="reqKind" onchange="onKindChange()">
-              <option value="gpu">gpu</option>
+              <option value="gpu">不限 GPU（自动分配）</option>
             </select>
           </div>
           <div class="field-group">
@@ -623,6 +623,27 @@
       return `剩 ${Math.max(1, remM)}m`;
     }
 
+    function shortModelName(model) {
+      return String(model || '')
+        .replace(/^NVIDIA\s+/i, '')
+        .replace(/^GeForce\s+/i, '')
+        .replace(/\s+Workstation Edition$/i, '')
+        .trim();
+    }
+
+    function parseTypeChoice(val) {
+      const raw = val || 'gpu';
+      const idx = raw.indexOf('::');
+      if (idx === -1) return { kind: raw, model: null };
+      return { kind: raw.slice(0, idx), model: raw.slice(idx + 2) };
+    }
+
+    function resourceMatchesChoice(r, choice) {
+      if (r.kind !== choice.kind) return false;
+      if (!choice.model) return true;
+      return ((r.labels && r.labels.model) || '') === choice.model;
+    }
+
     function syncSelectors(nodes) {
       latestNodes = nodes || [];
       const reqNodeEl = document.getElementById('reqNode');
@@ -631,21 +652,58 @@
 
       const prevReqNode = reqNodeEl.value;
       const prevHistNode = histNodeEl.value;
-      const prevKind = reqKindEl.value || 'gpu';
+      const prevChoiceVal = reqKindEl.value || 'gpu';
 
-      const kinds = new Set(['gpu']);
+      // 按 (kind, model) 聚合集群实际存在的 GPU 型号与其他资源类型
+      const modelStats = new Map();
+      const otherKinds = new Set();
       for (const n of latestNodes) {
         for (const r of (n.resources || [])) {
-          if (r.kind) kinds.add(r.kind);
+          if (r.kind === 'gpu') {
+            const m = (r.labels && r.labels.model) || '';
+            if (m) {
+              const cur = modelStats.get(m) || { model: m, vram: (r.labels && r.labels.vram_gb) || '', total: 0, online: 0 };
+              cur.total += 1;
+              if (n.online) cur.online += 1;
+              if (!cur.vram && r.labels && r.labels.vram_gb) cur.vram = r.labels.vram_gb;
+              modelStats.set(m, cur);
+            }
+          } else if (r.kind) {
+            otherKinds.add(r.kind);
+          }
         }
       }
 
-      reqNodeEl.innerHTML = '<option value="">自动分配</option>' + latestNodes.map(n => {
-        const cnt = (n.resources || []).length;
-        const st = n.online ? `${cnt} 卡` : '离线';
+      const typeOpts = ['<option value="gpu">不限 GPU（自动分配）</option>'];
+      const sortedModels = Array.from(modelStats.values()).sort((a, b) => {
+        const va = parseInt(a.vram || '0', 10);
+        const vb = parseInt(b.vram || '0', 10);
+        if (vb !== va) return vb - va;
+        return a.model.localeCompare(b.model);
+      });
+      for (const item of sortedModels) {
+        const vramTxt = item.vram ? ` · ${item.vram}GB` : '';
+        const val = `gpu::${item.model}`;
+        typeOpts.push(`<option value="${esc(val)}">${esc(shortModelName(item.model))}${esc(vramTxt)} (${item.online}/${item.total} 张)</option>`);
+      }
+      for (const k of Array.from(otherKinds).sort()) {
+        typeOpts.push(`<option value="${esc(k)}">${esc(k)}</option>`);
+      }
+      reqKindEl.innerHTML = typeOpts.join('');
+      const hasPrevChoice = Array.from(reqKindEl.options).some(o => o.value === prevChoiceVal);
+      reqKindEl.value = hasPrevChoice ? prevChoiceVal : 'gpu';
+
+      const choice = parseTypeChoice(reqKindEl.value);
+      const matchingNodes = latestNodes.filter(n =>
+        !choice.model || (n.resources || []).some(r => resourceMatchesChoice(r, choice))
+      );
+
+      reqNodeEl.innerHTML = '<option value="">自动分配</option>' + matchingNodes.map(n => {
+        const cnt = (n.resources || []).filter(r => resourceMatchesChoice(r, choice)).length;
+        const st = n.online ? `${cnt} 张` : '离线';
         return `<option value="${esc(n.node)}" ${n.online ? '' : 'disabled'}>${esc(n.node)} (${st})</option>`;
       }).join('');
-      if (prevReqNode && latestNodes.some(n => n.node === prevReqNode)) {
+      if (prevReqNode && matchingNodes.some(n => n.node === prevReqNode)) {
         reqNodeEl.value = prevReqNode;
       }
 
@@ -655,9 +713,6 @@
       if (prevHistNode && latestNodes.some(n => n.node === prevHistNode)) {
         histNodeEl.value = prevHistNode;
       }
-
-      reqKindEl.innerHTML = Array.from(kinds).map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join('');
-      reqKindEl.value = kinds.has(prevKind) ? prevKind : 'gpu';
 
       renderIdPicker();
     }
@@ -676,20 +731,23 @@
 
     function renderIdPicker() {
       const nodeName = document.getElementById('reqNode').value;
-      const kind = document.getElementById('reqKind').value || 'gpu';
+      const choice = parseTypeChoice(document.getElementById('reqKind').value);
       const picker = document.getElementById('reqIdsPicker');
       const countEl = document.getElementById('reqCount');
 
       if (!nodeName) {
         selectedResourceIds.clear();
         countEl.disabled = false;
-        picker.innerHTML = '<span class="muted">自动分配（也可直接点击上方 GPU 卡片选卡）</span>';
+        const hint = choice.model
+          ? `自动从「${esc(shortModelName(choice.model))}」空闲卡分配`
+          : '自动分配（也可直接点击上方 GPU 卡片选卡）';
+        picker.innerHTML = `<span class="muted">${hint}</span>`;
         updateVramPlaceholder();
         return;
       }
 
       const nodeObj = latestNodes.find(n => n.node === nodeName);
-      const resources = (nodeObj && nodeObj.resources || []).filter(r => r.kind === kind);
+      const resources = (nodeObj && nodeObj.resources || []).filter(r => resourceMatchesChoice(r, choice));
       const validIds = new Set(resources.map(r => r.resource_id));
       for (const id of Array.from(selectedResourceIds)) {
         if (!validIds.has(id)) selectedResourceIds.delete(id);
@@ -697,7 +755,7 @@
 
       if (!resources.length) {
         countEl.disabled = false;
-        picker.innerHTML = `<span class="muted">无可用 ${esc(kind)}</span>`;
+        picker.innerHTML = `<span class="muted">该节点无匹配资源</span>`;
         updateVramPlaceholder();
         return;
       }
@@ -723,9 +781,9 @@
     function updateVramPlaceholder() {
       const vramEl = document.getElementById('reqVram');
       const nodeName = document.getElementById('reqNode').value;
-      const kind = document.getElementById('reqKind').value || 'gpu';
+      const choice = parseTypeChoice(document.getElementById('reqKind').value);
       const nodeObj = latestNodes.find(n => n.node === nodeName);
-      const res = nodeObj && (nodeObj.resources || []).find(r => r.kind === kind && selectedResourceIds.has(r.resource_id));
+      const res = nodeObj && (nodeObj.resources || []).find(r => r.kind === choice.kind && selectedResourceIds.has(r.resource_id));
       if (res && res.labels && res.labels.vram_gb) {
         const total = parseInt(res.labels.vram_gb, 10);
         const used = res.allocated_vram_gb || 0;
@@ -745,7 +803,7 @@
 
     function onKindChange() {
       selectedResourceIds.clear();
-      renderIdPicker();
+      syncSelectors(latestNodes);
       renderNodes(latestNodes);
     }
 
@@ -759,9 +817,18 @@
     function pinResource(node, kind, rid) {
       const reqNodeEl = document.getElementById('reqNode');
       const reqKindEl = document.getElementById('reqKind');
-      const sameNodeAndKind = reqNodeEl.value === node && reqKindEl.value === kind;
+      const nodeObj = latestNodes.find(n => n.node === node);
+      const resObj = nodeObj && (nodeObj.resources || []).find(r => r.kind === kind && r.resource_id === rid);
+      const targetVal = (kind === 'gpu' && resObj && resObj.labels && resObj.labels.model)
+        ? `gpu::${resObj.labels.model}`
+        : kind;
+      const prevChoice = parseTypeChoice(reqKindEl.value);
+      const sameNodeAndKind = reqNodeEl.value === node && prevChoice.kind === kind;
+      if (Array.from(reqKindEl.options).some(o => o.value === targetVal)) {
+        reqKindEl.value = targetVal;
+      }
+      syncSelectors(latestNodes);
       reqNodeEl.value = node;
-      reqKindEl.value = kind;
       if (sameNodeAndKind) {
         if (selectedResourceIds.has(rid)) selectedResourceIds.delete(rid);
         else selectedResourceIds.add(rid);
@@ -773,11 +840,12 @@
     }
 
     function clearPin() {
+      document.getElementById('reqKind').value = 'gpu';
       document.getElementById('reqNode').value = '';
       selectedResourceIds.clear();
       document.getElementById('reqCount').value = 1;
       document.getElementById('reqCount').disabled = false;
-      renderIdPicker();
+      syncSelectors(latestNodes);
       renderNodes(latestNodes);
     }
 
@@ -968,13 +1036,13 @@
 
     function renderNodes(nodes) {
       const selNode = document.getElementById('reqNode').value;
-      const selKind = document.getElementById('reqKind').value || 'gpu';
+      const selChoice = parseTypeChoice(document.getElementById('reqKind').value);
 
       const grid = document.getElementById('gpuGrid');
       const cards = [];
       for (const n of nodes) {
         for (const r of (n.resources || [])) {
-          const isSel = selNode === n.node && selKind === r.kind && selectedResourceIds.has(r.resource_id);
+          const isSel = selNode === n.node && selChoice.kind === r.kind && selectedResourceIds.has(r.resource_id);
           let cls = 'free';
           let badge = '<span class="badge b-free">空闲</span>';
           if (!n.online || r.availability === 'OFFLINE') {
@@ -1073,17 +1141,20 @@
 
     async function requestLease() {
       const node = document.getElementById('reqNode').value || null;
+      const choice = parseTypeChoice(document.getElementById('reqKind').value);
       const ids = (node && selectedResourceIds.size > 0) ? Array.from(selectedResourceIds) : null;
       const shareMode = document.getElementById('reqShareMode').value;
       const rawVram = document.getElementById('reqVram').value.trim();
       const vramGb = (shareMode === 'shared' && rawVram) ? parseInt(rawVram, 10) : null;
+      const labelSelector = choice.model ? { model: choice.model } : {};
       const body = {
-        kind: document.getElementById('reqKind').value || 'gpu',
+        kind: choice.kind,
         count: ids ? ids.length : (parseInt(document.getElementById('reqCount').value, 10) || 1),
         hours: parseFloat(document.getElementById('reqHours').value) || 2.0,
         priority: document.getElementById('reqPriority').value,
         share_mode: shareMode,
         vram_gb: vramGb,
+        label_selector: labelSelector,
         task_name: document.getElementById('reqTask').value.trim() || 'web-job',
         preferred_node: node,
         resource_ids: ids,
@@ -1104,7 +1175,8 @@
     function callMcpQuickRequest(mode) {
       let node = document.getElementById('reqNode').value;
       let ids = Array.from(selectedResourceIds);
-      let kind = document.getElementById('reqKind').value || 'gpu';
+      const choice = parseTypeChoice(document.getElementById('reqKind').value);
+      let kind = choice.kind;
       if (!node) {
         const onlineNode = latestNodes.find(n => n.online && n.resources && n.resources.length);
         if (onlineNode) {
