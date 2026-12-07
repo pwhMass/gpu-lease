@@ -9,7 +9,6 @@ User=root
 EnvironmentFile=/etc/gpu-lease/agent.env
 ExecStart=/usr/local/bin/gpu-lease-agent \
   --server ${GPU_LEASE_SERVER} \
-  --token ${GPU_LEASE_NODE_TOKEN} \
   --node ${GPU_LEASE_NODE_NAME} \
   --state-dir /run/gpu-leases \
   --mode ${GPU_LEASE_MODE} \

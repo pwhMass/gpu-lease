@@ -12,7 +12,7 @@ use gpu_lease::nvidia::{
     evict_pids_gracefully, probe_compute_pids, probe_local_gpus_with_telemetry, read_pid_uid,
 };
 use gpu_lease::reconcile::{
-    build_node_reconcile_plan, plan_gpu_evictions_with_owners, write_user_env_file,
+    build_node_reconcile_plan, plan_gpu_evictions_with_exempt_uids, write_user_env_file,
     write_user_lease_state, GpuSystemdDriver, ReconcileMode, ResourceDriver,
 };
 
@@ -32,9 +32,9 @@ struct Cli {
     #[arg(long)]
     server: String,
 
-    /// 节点管理员 Token（is_admin=true）
+    /// 节点管理员 Token（is_admin=true；不传时自动读取环境变量 GPU_LEASE_NODE_TOKEN，避免出现在 /proc/cmdline）
     #[arg(long)]
-    token: String,
+    token: Option<String>,
 
     /// 本机节点名（如 node-a）
     #[arg(long)]
@@ -56,9 +56,29 @@ struct Cli {
     #[arg(long, default_value_t = 3)]
     evict_delay_secs: u64,
 
+    /// 豁免驱逐的 Linux 用户名或 UID（逗号分隔；不传时读取环境变量 GPU_LEASE_EVICT_EXEMPT_USERS，默认 "root"）
+    #[arg(long)]
+    evict_exempt_users: Option<String>,
+
     /// 无 GPU 环境下用于本地联调的模拟卡数量（0 表示调用真实 nvidia-smi）
     #[arg(long, default_value_t = 0)]
     mock_gpus: u32,
+}
+
+fn resolve_exempt_uids(spec: &str) -> BTreeSet<u32> {
+    let mut uids = BTreeSet::new();
+    for raw in spec.split(',') {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Ok(uid) = entry.parse::<u32>() {
+            uids.insert(uid);
+        } else if let Some(uid) = resolve_local_uid(entry) {
+            uids.insert(uid);
+        }
+    }
+    uids
 }
 
 fn resolve_local_uid(linux_user: &str) -> Option<u32> {
@@ -96,6 +116,15 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let token = cli
+        .token
+        .or_else(|| std::env::var("GPU_LEASE_NODE_TOKEN").ok())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing --token or GPU_LEASE_NODE_TOKEN env var"))?;
+    let evict_exempt_spec = cli
+        .evict_exempt_users
+        .or_else(|| std::env::var("GPU_LEASE_EVICT_EXEMPT_USERS").ok())
+        .unwrap_or_else(|| "root".into());
     let mode = match cli.mode {
         ModeArg::Audit => ReconcileMode::Audit,
         ModeArg::Enforce => ReconcileMode::Enforce,
@@ -137,7 +166,7 @@ async fn main() -> Result<()> {
 
         let resp = match http
             .post(&sync_url)
-            .bearer_auth(&cli.token)
+            .bearer_auth(&token)
             .json(&NodeSyncRequest {
                 node: cli.node.clone(),
                 resources: resources.clone(),
@@ -242,14 +271,16 @@ async fn main() -> Result<()> {
             }
         }
 
-        // 3. 精准清场：按 (GPU, UID) 清理未获批或已过宽限期的残留进程（共享卡不误伤同卡合法租户）
+        // 3. 精准清场：按 (GPU, UID) 清理未获批或已过宽限期的残留进程（共享卡不误伤同卡合法租户；尊重配置豁免名单）
         if cli.mock_gpus == 0 {
             if let Ok(procs) = probe_compute_pids() {
-                let rogue_pids = plan_gpu_evictions_with_owners(
+                let exempt_uids = resolve_exempt_uids(&evict_exempt_spec);
+                let rogue_pids = plan_gpu_evictions_with_exempt_uids(
                     &cli.node,
                     &resp.active_leases,
                     &procs,
                     resp.server_time,
+                    &exempt_uids,
                     |platform_user, _| {
                         resp.linux_user_map
                             .get(platform_user)

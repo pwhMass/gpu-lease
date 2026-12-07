@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
@@ -15,7 +16,9 @@ use tower_http::trace::TraceLayer;
 use crate::model::{
     NodeSyncRequest, NodeSyncResponse, Priority, RequestParams, ShareMode, UserRecord,
 };
-use crate::store::LeaseStore;
+use crate::store::{
+    LeaseStore, MAX_LEASE_DURATION_SECS, MAX_QUEUE_TTL_SECS, MAX_TASK_NAME_CHARS,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -174,11 +177,25 @@ async fn api_node_sync(
         }
     }
 
-    let _ = store.tick(now);
+    if let Err(e) = store.tick(now) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("lease tick failed: {e}")})),
+        )
+            .into_response();
+    }
 
-    let active_leases: Vec<_> = store
-        .list_active_leases()
-        .unwrap_or_default()
+    let all_active = match store.list_active_leases() {
+        Ok(list) => list,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("list active leases failed: {e}")})),
+            )
+                .into_response();
+        }
+    };
+    let active_leases: Vec<_> = all_active
         .into_iter()
         .filter(|l| l.node == req.node)
         .collect();
@@ -227,10 +244,12 @@ async fn api_overview(
         .list_resources(query.kind.as_deref())
         .unwrap_or_default();
     let leases = store.list_active_leases().unwrap_or_default();
+    let queued_leases = store.list_queued_leases().unwrap_or_default();
     Json(json!({
         "nodes": nodes,
         "resources": resources,
         "active_leases": leases,
+        "queued_leases": queued_leases,
     }))
     .into_response()
 }
@@ -289,6 +308,10 @@ struct ApiRequestBody {
     #[serde(default)]
     vram_gb: Option<u32>,
     idempotency_key: Option<String>,
+    #[serde(default)]
+    wait_if_busy: bool,
+    #[serde(default)]
+    queue_ttl_hours: Option<f64>,
 }
 
 impl ApiRequestBody {
@@ -308,6 +331,50 @@ impl ApiRequestBody {
                 format!("invalid share_mode '{raw}': expected 'exclusive' or 'shared'")
             }),
         }
+    }
+
+    fn resolved_priority(&self) -> Result<Priority, String> {
+        Priority::parse_strict(&self.priority).ok_or_else(|| {
+            format!(
+                "invalid priority '{}': expected 'normal', 'spot', or 'high'",
+                self.priority
+            )
+        })
+    }
+
+    fn resolved_duration_secs(&self) -> Result<i64, String> {
+        if !self.hours.is_finite() || self.hours <= 0.0 {
+            return Err("hours must be a finite positive number".into());
+        }
+        let max_hours = (MAX_LEASE_DURATION_SECS / 3600) as f64;
+        if self.hours > max_hours {
+            return Err(format!("hours must be <= {max_hours}"));
+        }
+        Ok((self.hours * 3600.0).round() as i64)
+    }
+
+    fn resolved_queue_ttl_secs(&self) -> Result<Option<i64>, String> {
+        let Some(ttl_h) = self.queue_ttl_hours else {
+            return Ok(None);
+        };
+        if !ttl_h.is_finite() || ttl_h <= 0.0 {
+            return Err("queue_ttl_hours must be a finite positive number".into());
+        }
+        let max_h = (MAX_QUEUE_TTL_SECS / 3600) as f64;
+        if ttl_h > max_h {
+            return Err(format!("queue_ttl_hours must be <= {max_h}"));
+        }
+        Ok(Some((ttl_h * 3600.0).round() as i64))
+    }
+
+    fn validated_task_name(&self, default: &str) -> Result<String, String> {
+        let name = self.task_name.clone().unwrap_or_else(|| default.into());
+        if name.chars().count() > MAX_TASK_NAME_CHARS {
+            return Err(format!(
+                "task_name exceeds maximum length of {MAX_TASK_NAME_CHARS} characters"
+            ));
+        }
+        Ok(name)
     }
 }
 
@@ -336,7 +403,12 @@ async fn api_request_lease(
             return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
         }
     };
-    let priority = Priority::parse(&body.priority);
+    let priority = match body.resolved_priority() {
+        Ok(p) => p,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
+        }
+    };
     if priority == Priority::High && !user.is_admin {
         return (
             StatusCode::FORBIDDEN,
@@ -344,6 +416,24 @@ async fn api_request_lease(
         )
             .into_response();
     }
+    let duration_secs = match body.resolved_duration_secs() {
+        Ok(s) => s,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
+        }
+    };
+    let queue_ttl_secs = match body.resolved_queue_ttl_secs() {
+        Ok(s) => s,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
+        }
+    };
+    let task_name = match body.validated_task_name("experiment") {
+        Ok(t) => t,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
+        }
+    };
     let count = body.resolved_count();
     let mut store = state.store.lock().expect("lock store");
     let res = store.request_lease(
@@ -351,15 +441,17 @@ async fn api_request_lease(
             platform_user: user.platform_user,
             kind: body.kind,
             count,
-            duration_secs: (body.hours * 3600.0) as i64,
+            duration_secs,
             priority,
-            task_name: body.task_name.unwrap_or_else(|| "experiment".into()),
+            task_name,
             label_selector: body.label_selector,
             preferred_node: body.preferred_node,
             resource_ids: body.resource_ids,
             share_mode,
             vram_gb: body.vram_gb,
             idempotency_key: body.idempotency_key,
+            wait_if_busy: body.wait_if_busy,
+            queue_ttl_secs,
         },
         Utc::now(),
     );
@@ -502,8 +594,17 @@ async fn api_release_lease(
                 .into_response();
         }
     }
-    match store.release_lease(&id) {
-        Ok(released) => Json(json!({"lease_id": id, "released": released})).into_response(),
+    match store.release_lease_and_promote(&id, Utc::now()) {
+        Ok((released, promoted)) => {
+            let mut body = json!({"lease_id": id, "released": released});
+            if !promoted.is_empty() {
+                body["promoted_lease_ids"] = json!(promoted
+                    .into_iter()
+                    .map(|l| l.lease_id)
+                    .collect::<Vec<_>>());
+            }
+            Json(body).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
@@ -568,15 +669,6 @@ async fn api_admin_bind_user(
 
 // --- 极简标准 MCP Streamable HTTP (JSON-RPC 2.0) ---
 
-#[derive(Deserialize)]
-struct JsonRpcReq {
-    jsonrpc: Option<String>,
-    id: Option<Value>,
-    method: String,
-    #[serde(default)]
-    params: Value,
-}
-
 #[derive(Serialize)]
 struct JsonRpcResp {
     jsonrpc: &'static str,
@@ -588,22 +680,64 @@ struct JsonRpcResp {
     error: Option<Value>,
 }
 
+fn is_valid_jsonrpc_id(id: &Value) -> bool {
+    match id {
+        Value::String(_) => true,
+        Value::Number(n) => n.is_i64() || n.is_u64(),
+        _ => false,
+    }
+}
+
+const MCP_SERVER_INSTRUCTIONS: &str = "\
+Lab GPU & resource lease scheduler (gpu-lease). Follow this workflow:
+1. Inspect first: call `resource_overview` before requesting to check nodes, GPU models (`labels.model`), VRAM, utilization, `UNREGISTERED_BUSY` warnings, `active_leases`, and `queued_leases`. Avoid GPUs marked `UNREGISTERED_BUSY`.
+2. Request before use: call `resource_request` before running any GPU job. Use `share_mode=\"shared\"` with `vram_gb` for light debugging or small inference, and `exclusive` for training/benchmarks. Use `priority=\"normal\"` for regular jobs or `\"spot\"` for preemptible idle jobs. Pass a stable `idempotency_key` when retrying.
+3. Targeting: filter by GPU model with `label_selector` (e.g. `{\"model\": \"RTX PRO 6000\"}`) or pin exact GPUs with `preferred_node` + `resource_ids`.
+4. Wait queue: if matching GPUs are busy, set `wait_if_busy=true` (optional `queue_ttl_hours`, default 6h, max 24h) to enter the FIFO queue. A queued response returns `granted=false` with `queued=true` (`lease.status=\"QUEUED\"`), so check `queued` or `lease.status` rather than only `granted`. Waiting blocks another user's holder renewals (same-user queuing does not self-block) and auto-promotes on release; check status via `resource_overview` or cancel via `resource_release(lease_id)`.
+5. Lifecycle: extend active leases before expiry with `resource_renew` (rejected if another user is waiting in queue), and always call `resource_release(lease_id)` immediately when done.";
+
 async fn mcp_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<JsonRpcReq>,
+    raw_body: Bytes,
 ) -> Response {
     let user = match authenticate(&state, &headers) {
         Ok(u) => u,
         Err(r) => return r,
     };
 
-    if req.jsonrpc.as_deref() != Some("2.0")
-        || req
-            .id
-            .as_ref()
-            .is_some_and(|id| !id.is_string() && !id.is_number())
-    {
+    let parsed: Value = match serde_json::from_slice(&raw_body) {
+        Ok(v) => v,
+        Err(_) => {
+            return Json(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {"code": -32700, "message": "parse error: invalid JSON"}
+            }))
+            .into_response();
+        }
+    };
+
+    let Some(obj) = parsed.as_object() else {
+        return Json(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {"code": -32600, "message": "invalid JSON-RPC request"}
+        }))
+        .into_response();
+    };
+
+    let jsonrpc_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Json(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {"code": -32600, "message": "invalid JSON-RPC request: missing method"}
+        }))
+        .into_response();
+    };
+
+    if !jsonrpc_ok {
         return Json(json!({
             "jsonrpc": "2.0",
             "id": null,
@@ -612,97 +746,154 @@ async fn mcp_handler(
         .into_response();
     }
 
-    let result = match req.method.as_str() {
+    // 区分合法通知（method 以 notifications/ 开头且省略 id）与非法 id（显式 null、小数、缺失 id 的非通知调用）
+    let req_id = match obj.get("id") {
+        None => {
+            if method.starts_with("notifications/") {
+                return StatusCode::ACCEPTED.into_response();
+            }
+            return Json(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {"code": -32600, "message": "invalid JSON-RPC request: missing id"}
+            }))
+            .into_response();
+        }
+        Some(id_val) => {
+            if !is_valid_jsonrpc_id(id_val) {
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {"code": -32600, "message": "invalid JSON-RPC request: invalid id"}
+                }))
+                .into_response();
+            }
+            id_val.clone()
+        }
+    };
+
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
+
+    let result = match method {
         "initialize" => Ok(json!({
             "protocolVersion": "2025-03-26",
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "gpu-lease", "version": env!("CARGO_PKG_VERSION") }
+            "serverInfo": { "name": "gpu-lease", "version": env!("CARGO_PKG_VERSION") },
+            "instructions": MCP_SERVER_INSTRUCTIONS
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
             "tools": [
                 {
                     "name": "resource_overview",
-                    "description": "Inspect all lab resources (GPUs, etc.) and active leases.",
+                    "description": "Inspect all lab nodes and resources (GPU model, VRAM, utilization, UNREGISTERED_BUSY status), active leases, and queued wait-list requests.",
+                    "annotations": {
+                        "readOnlyHint": true,
+                        "destructiveHint": false,
+                        "idempotentHint": true,
+                        "openWorldHint": false
+                    },
                     "inputSchema": {
                         "type": "object",
-                        "properties": { "kind": { "type": "string", "description": "Optional filter, e.g. 'gpu'" } }
+                        "properties": { "kind": { "type": "string", "description": "Optional resource kind filter, e.g. 'gpu'" } }
                     }
                 },
                 {
                     "name": "resource_request",
-                    "description": "Request resource lease (supports exclusive or shared VRAM-budgeted mode, exact preferred_node + resource_ids targeting, or topology-aware auto allocation).",
+                    "description": "Request a resource lease (supports exclusive or shared VRAM-budgeted mode, label_selector GPU model filtering, exact preferred_node + resource_ids targeting, topology-aware auto allocation, and optional FIFO wait queue via wait_if_busy).",
+                    "annotations": {
+                        "readOnlyHint": false,
+                        "destructiveHint": false,
+                        "idempotentHint": false,
+                        "openWorldHint": false
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "kind": { "type": "string", "default": "gpu" },
-                            "count": { "type": "integer", "default": 1 },
-                            "hours": { "type": "number", "default": 2.0 },
+                            "kind": { "type": "string", "default": "gpu", "description": "Resource kind (default 'gpu')" },
+                            "count": { "type": "integer", "default": 1, "minimum": 1, "description": "Number of GPUs/resources to request (default 1)" },
+                            "hours": { "type": "number", "default": 2.0, "description": "Lease duration in hours (default 2.0, max 168h per request; cumulative remaining duration capped at 336h with renewals)" },
                             "priority": { "type": "string", "enum": ["normal", "spot"], "default": "normal", "description": "'normal' for regular usage, 'spot' for preemptible idle workloads" },
                             "share_mode": { "type": "string", "enum": ["exclusive", "shared"], "default": "exclusive", "description": "Use 'exclusive' for whole GPU ownership or 'shared' to co-share a GPU within VRAM budget & slot cap" },
-                            "vram_gb": { "type": "integer", "minimum": 0, "description": "Optional estimated VRAM budget in GB when share_mode is 'shared'" },
-                            "task_name": { "type": "string" },
-                            "idempotency_key": { "type": "string" },
+                            "vram_gb": { "type": "integer", "minimum": 0, "description": "Optional estimated VRAM budget as an integer in GB when share_mode is 'shared' (note: resource_overview labels.vram_gb is a string label, pass an integer here)" },
+                            "task_name": { "type": "string", "description": "Short human-readable job label (max 128 chars)" },
+                            "idempotency_key": { "type": "string", "description": "Optional stable client key to safely retry without creating duplicate leases" },
                             "preferred_node": { "type": "string", "description": "Pin to a specific machine, e.g. 'gpu-node-3'" },
                             "resource_ids": { "type": "array", "items": { "type": "string" }, "description": "Pin exact GPU IDs on preferred_node, e.g. ['0']" },
-                            "label_selector": { "type": "object" }
+                            "label_selector": { "type": "object", "description": "Optional key-value label filter, e.g. {\"model\": \"RTX PRO 6000\"}" },
+                            "wait_if_busy": { "type": "boolean", "default": false, "description": "If true and no matching resource is free now, enter FIFO wait queue (blocks another user's holder renewals and auto-promotes on release)" },
+                            "queue_ttl_hours": { "type": "number", "default": 6.0, "description": "Optional max hours to stay in wait queue before auto-expiring (default 6h, max 24h)" }
                         }
                     }
                 },
                 {
                     "name": "resource_history",
-                    "description": "Query lease history (active & released), filterable by user, node, and kind.",
+                    "description": "Query lease history (active, queued & released) ordered newest-first, filterable by user, node, and kind.",
+                    "annotations": {
+                        "readOnlyHint": true,
+                        "destructiveHint": false,
+                        "idempotentHint": true,
+                        "openWorldHint": false
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "user": { "type": "string" },
-                            "node": { "type": "string" },
-                            "kind": { "type": "string" },
-                            "limit": { "type": "integer", "default": 20 }
+                            "user": { "type": "string", "description": "Optional platform username filter" },
+                            "node": { "type": "string", "description": "Optional node name filter" },
+                            "kind": { "type": "string", "description": "Optional resource kind filter, e.g. 'gpu'" },
+                            "limit": { "type": "integer", "default": 20, "description": "Max records to return (default 20, max 500)" }
                         }
                     }
                 },
                 {
                     "name": "resource_renew",
-                    "description": "Renew an existing active or expiring lease.",
+                    "description": "Renew an existing active or expiring lease (rejected if another user is waiting in queue; same-user queuing does not block renewal).",
+                    "annotations": {
+                        "readOnlyHint": false,
+                        "destructiveHint": false,
+                        "idempotentHint": false,
+                        "openWorldHint": false
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "lease_id": { "type": "string" },
-                            "add_hours": { "type": "number", "default": 1.0 }
+                            "lease_id": { "type": "string", "description": "Target active lease ID to extend" },
+                            "add_hours": { "type": "number", "default": 1.0, "description": "Hours to add per call in (0, 168]; total remaining lease duration after renewal is capped at 336h" }
                         },
                         "required": ["lease_id"]
                     }
                 },
                 {
                     "name": "resource_release",
-                    "description": "Release a held lease immediately after workload finishes.",
+                    "description": "Release a held lease (or cancel a queued request) and immediately promote the next waiting request if any.",
+                    "annotations": {
+                        "readOnlyHint": false,
+                        "destructiveHint": true,
+                        "idempotentHint": true,
+                        "openWorldHint": false
+                    },
                     "inputSchema": {
                         "type": "object",
-                        "properties": { "lease_id": { "type": "string" } },
+                        "properties": { "lease_id": { "type": "string", "description": "Lease ID to release or queued request ID to cancel" } },
                         "required": ["lease_id"]
                     }
                 }
             ]
         })),
-        "tools/call" => handle_mcp_tool_call(&state, &user, &req.params),
+        "tools/call" => handle_mcp_tool_call(&state, &user, &params),
         other => Err(json!({"code": -32601, "message": format!("method not found: {other}")})),
     };
-
-    if req.id.is_none() {
-        return StatusCode::ACCEPTED.into_response();
-    }
 
     let resp = match result {
         Ok(val) => JsonRpcResp {
             jsonrpc: "2.0",
-            id: req.id,
+            id: Some(req_id),
             result: Some(val),
             error: None,
         },
         Err(err) => JsonRpcResp {
             jsonrpc: "2.0",
-            id: req.id,
+            id: Some(req_id),
             result: None,
             error: Some(err),
         },
@@ -761,19 +952,35 @@ fn handle_mcp_tool_call(
             let now = Utc::now();
             let nodes = store
                 .build_node_overviews(query.kind.as_deref(), now)
-                .unwrap_or_default();
-            let leases = store.list_active_leases().unwrap_or_default();
-            json!({ "nodes": nodes, "active_leases": leases })
+                .map_err(|e| json!({"code": -32603, "message": format!("overview query failed: {e}")}))?;
+            let leases = store
+                .list_active_leases()
+                .map_err(|e| json!({"code": -32603, "message": format!("active leases query failed: {e}")}))?;
+            let queued = store
+                .list_queued_leases()
+                .map_err(|e| json!({"code": -32603, "message": format!("queued leases query failed: {e}")}))?;
+            json!({ "nodes": nodes, "active_leases": leases, "queued_leases": queued })
         }
         "resource_request" => {
             let body: ApiRequestBody = parse_mcp_arguments(args)?;
             let share_mode = body
                 .resolved_share_mode()
                 .map_err(|msg| json!({"code": -32602, "message": msg}))?;
-            let priority = Priority::parse(&body.priority);
+            let priority = body
+                .resolved_priority()
+                .map_err(|msg| json!({"code": -32602, "message": msg}))?;
             if priority == Priority::High && !user.is_admin {
                 return Err(json!({"code": -32000, "message": "high priority requires admin role"}));
             }
+            let duration_secs = body
+                .resolved_duration_secs()
+                .map_err(|msg| json!({"code": -32602, "message": msg}))?;
+            let queue_ttl_secs = body
+                .resolved_queue_ttl_secs()
+                .map_err(|msg| json!({"code": -32602, "message": msg}))?;
+            let task_name = body
+                .validated_task_name("agent-job")
+                .map_err(|msg| json!({"code": -32602, "message": msg}))?;
             let count = body.resolved_count();
             let mut store = state.store.lock().expect("lock store");
             match store.request_lease(
@@ -781,15 +988,17 @@ fn handle_mcp_tool_call(
                     platform_user: user.platform_user.clone(),
                     kind: body.kind,
                     count,
-                    duration_secs: (body.hours * 3600.0) as i64,
+                    duration_secs,
                     priority,
-                    task_name: body.task_name.unwrap_or_else(|| "agent-job".into()),
+                    task_name,
                     label_selector: body.label_selector,
                     preferred_node: body.preferred_node,
                     resource_ids: body.resource_ids,
                     share_mode,
                     vram_gb: body.vram_gb,
                     idempotency_key: body.idempotency_key,
+                    wait_if_busy: body.wait_if_busy,
+                    queue_ttl_secs,
                 },
                 Utc::now(),
             ) {
@@ -807,14 +1016,21 @@ fn handle_mcp_tool_call(
                     query.kind.as_deref(),
                     query.limit.unwrap_or(20),
                 )
-                .unwrap_or_default();
+                .map_err(|e| json!({"code": -32603, "message": format!("history query failed: {e}")}))?;
             json!({ "history": history })
         }
         "resource_renew" => {
             let args: McpRenewArgs = parse_mcp_arguments(args)?;
+            let max_hours = (MAX_LEASE_DURATION_SECS / 3600) as f64;
+            if !args.add_hours.is_finite() || args.add_hours <= 0.0 || args.add_hours > max_hours {
+                return Err(json!({
+                    "code": -32602,
+                    "message": format!("add_hours must be a finite number in (0, {max_hours}]")
+                }));
+            }
             let store = state.store.lock().expect("lock store");
             check_mcp_lease_owner(&store, user, &args.lease_id)?;
-            match store.renew_lease(&args.lease_id, (args.add_hours * 3600.0) as i64, Utc::now()) {
+            match store.renew_lease(&args.lease_id, (args.add_hours * 3600.0).round() as i64, Utc::now()) {
                 Ok(lease) => serde_json::to_value(lease).unwrap_or(Value::Null),
                 Err(e) => json!({"renewed": false, "error": e.to_string()}),
             }
@@ -823,8 +1039,20 @@ fn handle_mcp_tool_call(
             let args: McpReleaseArgs = parse_mcp_arguments(args)?;
             let store = state.store.lock().expect("lock store");
             check_mcp_lease_owner(&store, user, &args.lease_id)?;
-            match store.release_lease(&args.lease_id) {
-                Ok(released) => json!({"lease_id": args.lease_id, "released": released}),
+            match store.release_lease_and_promote(&args.lease_id, Utc::now()) {
+                Ok((released, promoted)) => {
+                    let mut out = json!({
+                        "lease_id": args.lease_id,
+                        "released": released,
+                    });
+                    if !promoted.is_empty() {
+                        out["promoted_lease_ids"] = json!(promoted
+                            .into_iter()
+                            .map(|l| l.lease_id)
+                            .collect::<Vec<_>>());
+                    }
+                    out
+                }
                 Err(e) => json!({"released": false, "error": e.to_string()}),
             }
         }

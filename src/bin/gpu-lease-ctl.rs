@@ -236,6 +236,8 @@ fn main() -> Result<()> {
                     share_mode: parsed_share_mode,
                     vram_gb,
                     idempotency_key,
+                    wait_if_busy: false,
+                    queue_ttl_secs: None,
                 },
                 now,
             )?;

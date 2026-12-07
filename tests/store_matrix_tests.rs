@@ -324,7 +324,7 @@ fn duration_conversion_and_consecutive_active_renewals_preserve_grace() {
         (0.0, 60),
         (0.00001, 60),
         (0.5, 1800),
-        (1e6, 3_600_000_000_i64),
+        (168.0, 168 * 3600),
     ] {
         let mut req = request("duration");
         req.duration_secs = (hours * 3600.0) as i64;

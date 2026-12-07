@@ -200,11 +200,16 @@ fn idempotent_replay_preserves_original_allocation_and_rejects_other_users() {
     assert_eq!(replay.resource_ids, ["0"]);
     assert_eq!(replay.expires_at, original.expires_at);
     req.platform_user = "bob".into();
-    assert!(store.request_lease(&req, later).is_err());
+    let bob_lease = store.request_lease(&req, later).unwrap().lease.unwrap();
+    assert_ne!(bob_lease.lease_id, original.lease_id);
+    assert_eq!(bob_lease.platform_user, "bob");
+    assert_eq!(bob_lease.resource_ids, ["1"]);
     req.platform_user = "alice".into();
     store.release_lease(&original.lease_id).unwrap();
-    assert_eq!(store.request_lease(&req, later).unwrap().lease.unwrap().status, Released);
-    assert_eq!(store.list_lease_history(None, None, None, 100).unwrap().len(), 1);
+    let after_release = store.request_lease(&req, later).unwrap();
+    assert!(!after_release.granted);
+    assert_eq!(after_release.lease.unwrap().status, Released);
+    assert_eq!(store.list_lease_history(None, None, None, 100).unwrap().len(), 2);
 }
 
 #[test]

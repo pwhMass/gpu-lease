@@ -26,10 +26,15 @@ impl Priority {
     }
 
     pub fn parse(s: &str) -> Self {
+        Self::parse_strict(s).unwrap_or(Self::Normal)
+    }
+
+    pub fn parse_strict(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "spot" => Self::Spot,
-            "high" => Self::High,
-            _ => Self::Normal,
+            "spot" => Some(Self::Spot),
+            "normal" => Some(Self::Normal),
+            "high" => Some(Self::High),
+            _ => None,
         }
     }
 }
@@ -64,10 +69,15 @@ fn is_exclusive_mode(mode: &ShareMode) -> bool {
     *mode == ShareMode::Exclusive
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// 租约生命周期状态机
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum LeaseStatus {
+    Queued,
     Active,
     ExpiringSoon,
     GracePeriod,
@@ -78,6 +88,7 @@ pub enum LeaseStatus {
 impl LeaseStatus {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Queued => "QUEUED",
             Self::Active => "ACTIVE",
             Self::ExpiringSoon => "EXPIRING_SOON",
             Self::GracePeriod => "GRACE_PERIOD",
@@ -88,6 +99,7 @@ impl LeaseStatus {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "QUEUED" => Some(Self::Queued),
             "ACTIVE" => Some(Self::Active),
             "EXPIRING_SOON" => Some(Self::ExpiringSoon),
             "GRACE_PERIOD" => Some(Self::GracePeriod),
@@ -171,6 +183,13 @@ impl ActionPayload {
         let grace_remaining_seconds = (lease.grace_ends_at - now).num_seconds().max(0);
 
         let next_actions = match lease.status {
+            LeaseStatus::Queued => vec![
+                "Queued for resource; poll resource_overview to check promotion to ACTIVE".into(),
+                format!(
+                    "Call resource_release(lease_id='{}') to cancel queued request",
+                    lease.lease_id
+                ),
+            ],
             LeaseStatus::Active => vec![],
             LeaseStatus::ExpiringSoon => {
                 if can_renew {
@@ -248,11 +267,19 @@ pub struct RequestParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_gb: Option<u32>,
     pub idempotency_key: Option<String>,
+    /// 无空闲资源时是否进入轻量化 FIFO 排队队列（默认 false，立即返回）
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wait_if_busy: bool,
+    /// 排队最大等待 TTL（秒，可选；默认 6 小时，上限 24 小时，超时自动失效防幽灵占卡）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_ttl_secs: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestOutcome {
     pub granted: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub queued: bool,
     pub lease: Option<Lease>,
     pub preempted_lease_ids: Vec<String>,
     pub message: String,

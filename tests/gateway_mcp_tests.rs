@@ -117,14 +117,19 @@ async fn initializes_accepts_notification_and_answers_ping() {
         }),
     )
     .await;
+    assert_eq!(result["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(result["result"]["capabilities"], json!({"tools": {}}));
     assert_eq!(
-        result["result"],
-        json!({
-            "protocolVersion":"2025-03-26",
-            "capabilities":{"tools":{}},
-            "serverInfo":{"name":"gpu-lease","version":env!("CARGO_PKG_VERSION")}
-        })
+        result["result"]["serverInfo"],
+        json!({"name": "gpu-lease", "version": env!("CARGO_PKG_VERSION")})
     );
+    let instructions = result["result"]["instructions"]
+        .as_str()
+        .expect("initialize should return MCP server instructions");
+    assert!(instructions.contains("resource_overview"));
+    assert!(instructions.contains("resource_request"));
+    assert!(instructions.contains("wait_if_busy"));
+    assert!(instructions.contains("resource_release"));
     let initialized = send(
         &app,
         Some(ALICE),
@@ -370,4 +375,188 @@ async fn lease_mutations_enforce_ownership_and_allow_administrator() {
     );
     let history = call(&app, ALICE, "resource_history", json!({"user":"alice"})).await;
     assert_eq!(history["history"][0]["status"], "RELEASED");
+}
+
+#[tokio::test]
+async fn mcp_wait_queue_blocks_renewal_promotes_fifo_and_supports_cancel() {
+    let app = app();
+    // Alice holds alpha#0
+    let a = call(
+        &app,
+        ALICE,
+        "resource_request",
+        json!({"preferred_node":"alpha","resource_ids":["0"],"hours":1.0,"task_name":"holder"}),
+    )
+    .await;
+    assert_eq!(a["granted"], true);
+    let a_id = a["lease"]["lease_id"].as_str().unwrap().to_string();
+
+    // Spot cannot enter wait queue
+    let spot_q = call(
+        &app,
+        BOB,
+        "resource_request",
+        json!({"preferred_node":"alpha","resource_ids":["0"],"priority":"spot","wait_if_busy":true}),
+    )
+    .await;
+    assert_eq!(spot_q["granted"], false);
+    assert!(spot_q.get("queued").is_none());
+
+    // Bob queues for alpha#0 (with 0 new MCP tools!)
+    let b = call(
+        &app,
+        BOB,
+        "resource_request",
+        json!({"preferred_node":"alpha","resource_ids":["0"],"hours":2.0,"wait_if_busy":true,"queue_ttl_hours":1.0,"task_name":"waiter-1"}),
+    )
+    .await;
+    assert_eq!(b["granted"], false);
+    assert_eq!(b["queued"], true);
+    assert_eq!(b["lease"]["status"], "QUEUED");
+    let b_id = b["lease"]["lease_id"].as_str().unwrap().to_string();
+
+    // Overview shows queued_leases separately from active_leases
+    let ov = call(&app, BOB, "resource_overview", json!({"kind":"gpu"})).await;
+    assert_eq!(ov["queued_leases"].as_array().unwrap().len(), 1);
+    assert_eq!(ov["queued_leases"][0]["lease_id"], b_id);
+
+    // Alice's renewal is blocked while Bob is waiting in queue
+    let blocked_renew = call(
+        &app,
+        ALICE,
+        "resource_renew",
+        json!({"lease_id":a_id,"add_hours":1.0}),
+    )
+    .await;
+    assert_eq!(blocked_renew["renewed"], false);
+    assert!(blocked_renew["error"]
+        .as_str()
+        .unwrap()
+        .contains("waiting in queue"));
+
+    // Alice releases -> Bob is automatically promoted to ACTIVE
+    let rel = call(&app, ALICE, "resource_release", json!({"lease_id":a_id})).await;
+    assert_eq!(rel["released"], true);
+    assert_eq!(rel["promoted_lease_ids"], json!([b_id]));
+
+    let ov2 = call(&app, BOB, "resource_overview", json!({"kind":"gpu"})).await;
+    assert_eq!(ov2["queued_leases"].as_array().unwrap().len(), 0);
+    assert_eq!(ov2["active_leases"].as_array().unwrap().len(), 1);
+    assert_eq!(ov2["active_leases"][0]["lease_id"], b_id);
+    assert_eq!(ov2["active_leases"][0]["status"], "ACTIVE");
+
+    // Alice queues and cancels via resource_release
+    let a_q = call(
+        &app,
+        ALICE,
+        "resource_request",
+        json!({"preferred_node":"alpha","resource_ids":["0"],"wait_if_busy":true}),
+    )
+    .await;
+    assert_eq!(a_q["queued"], true);
+    let a_qid = a_q["lease"]["lease_id"].as_str().unwrap().to_string();
+    let cancel = call(&app, ALICE, "resource_release", json!({"lease_id":a_qid})).await;
+    assert_eq!(cancel["released"], true);
+    assert!(cancel.get("promoted_lease_ids").is_none());
+
+    // Now Bob can renew freely since queue is empty
+    let ok_renew = call(
+        &app,
+        BOB,
+        "resource_renew",
+        json!({"lease_id":b_id,"add_hours":1.0}),
+    )
+    .await;
+    assert_eq!(ok_renew["lease_id"], b_id);
+}
+
+#[tokio::test]
+async fn mcp_hardening_rejects_bad_json_ids_durations_priority_and_scopes_idempotency() {
+    let app = app();
+
+    // 1. Raw malformed JSON -> -32700 Parse error
+    let raw_req = Request::post("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, ALICE)
+        .body(Body::from("{not-valid-json"))
+        .unwrap();
+    let raw_resp = app.clone().oneshot(raw_req).await.unwrap();
+    let parse_err = read_json(raw_resp, StatusCode::OK).await;
+    assert_eq!(parse_err["error"]["code"], -32700);
+
+    // 2. Explicit id:null, fractional id, or missing id on mutating tools/call -> -32600 and NO mutation
+    for bad in [
+        json!({"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"resource_request","arguments":{"preferred_node":"alpha","resource_ids":["0"]}}}),
+        json!({"jsonrpc":"2.0","id":1.5,"method":"tools/call","params":{"name":"resource_request","arguments":{"preferred_node":"alpha","resource_ids":["0"]}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"resource_request","arguments":{"preferred_node":"alpha","resource_ids":["0"]}}}),
+    ] {
+        let resp = send(&app, Some(ALICE), bad).await;
+        let body = read_json(resp, StatusCode::OK).await;
+        assert_eq!(body["error"]["code"], -32600);
+    }
+    let ov = call(&app, ALICE, "resource_overview", json!({"kind":"gpu"})).await;
+    assert_eq!(ov["active_leases"].as_array().unwrap().len(), 0);
+
+    // 3. Invalid hours / add_hours / oversized task_name / priority typo -> -32602
+    let spot = call(
+        &app,
+        BOB,
+        "resource_request",
+        json!({"preferred_node":"alpha","resource_ids":["0"],"priority":"spot"}),
+    )
+    .await;
+    assert_eq!(spot["granted"], true);
+
+    for bad_args in [
+        json!({"preferred_node":"alpha","resource_ids":["0"],"hours":-1.0}),
+        json!({"preferred_node":"alpha","resource_ids":["0"],"hours":0.0}),
+        json!({"preferred_node":"alpha","resource_ids":["0"],"hours":200.0}),
+        json!({"preferred_node":"alpha","resource_ids":["0"],"priority":"spott"}),
+        json!({"preferred_node":"alpha","resource_ids":["0"],"task_name":"x".repeat(200)}),
+    ] {
+        let resp = rpc(
+            &app,
+            ALICE,
+            "tools/call",
+            json!({"name":"resource_request","arguments":bad_args}),
+        )
+        .await;
+        assert_eq!(resp["error"]["code"], -32602, "{resp}");
+    }
+    // Spot lease must remain untouched after rejected requests
+    let ov_after = call(&app, BOB, "resource_overview", json!({"kind":"gpu"})).await;
+    assert_eq!(ov_after["active_leases"].as_array().unwrap().len(), 1);
+    assert_eq!(ov_after["active_leases"][0]["status"], "ACTIVE");
+
+    // Negative / zero / over-limit add_hours rejected
+    let spot_id = spot["lease"]["lease_id"].as_str().unwrap();
+    for bad_add in [-1.0, 0.0, 200.0] {
+        let resp = rpc(
+            &app,
+            BOB,
+            "tools/call",
+            json!({"name":"resource_renew","arguments":{"lease_id":spot_id,"add_hours":bad_add}}),
+        )
+        .await;
+        assert_eq!(resp["error"]["code"], -32602, "{resp}");
+    }
+
+    // 4. Per-user scoped idempotency_key: Alice and Bob can reuse the same key on different free GPUs
+    let a_idem = call(
+        &app,
+        ALICE,
+        "resource_request",
+        json!({"preferred_node":"beta","resource_ids":["0"],"idempotency_key":"shared-key-1"}),
+    )
+    .await;
+    let b_idem = call(
+        &app,
+        BOB,
+        "resource_request",
+        json!({"preferred_node":"beta","resource_ids":["1"],"idempotency_key":"shared-key-1"}),
+    )
+    .await;
+    assert_eq!(a_idem["granted"], true);
+    assert_eq!(b_idem["granted"], true);
+    assert_ne!(a_idem["lease"]["lease_id"], b_idem["lease"]["lease_id"]);
 }

@@ -17,6 +17,11 @@ const DEFAULT_NORMAL_GRACE_SECS: i64 = 10 * 60;
 const DEFAULT_SPOT_PREEMPT_GRACE_SECS: i64 = 5;
 pub const NODE_OFFLINE_SECS: i64 = 30;
 pub const DEFAULT_MAX_SHARED_PER_RESOURCE: usize = 4;
+pub const MAX_LEASE_DURATION_SECS: i64 = 7 * 24 * 3600;
+pub const MAX_LEASE_TOTAL_REMAINING_SECS: i64 = 14 * 24 * 3600;
+pub const MAX_TASK_NAME_CHARS: usize = 128;
+pub const DEFAULT_QUEUE_TTL_SECS: i64 = 6 * 3600;
+pub const MAX_QUEUE_TTL_SECS: i64 = 24 * 3600;
 
 pub fn hash_token(token: &str) -> String {
     let mut hasher = Sha256::new();
@@ -94,7 +99,8 @@ impl LeaseStore {
                 expires_at        TEXT NOT NULL,
                 grace_ends_at     TEXT NOT NULL,
                 share_mode        TEXT NOT NULL DEFAULT 'EXCLUSIVE',
-                vram_gb           INTEGER
+                vram_gb           INTEGER,
+                queue_params_json TEXT
             );
 
             CREATE TABLE IF NOT EXISTS feedback_messages (
@@ -125,6 +131,10 @@ impl LeaseStore {
         if !cols.contains("vram_gb") {
             self.conn
                 .execute("ALTER TABLE leases ADD COLUMN vram_gb INTEGER", [])?;
+        }
+        if !cols.contains("queue_params_json") {
+            self.conn
+                .execute("ALTER TABLE leases ADD COLUMN queue_params_json TEXT", [])?;
         }
         let mut res_stmt = self.conn.prepare("PRAGMA table_info(resources)")?;
         let res_cols: BTreeSet<String> = res_stmt
@@ -506,13 +516,112 @@ impl LeaseStore {
             SELECT lease_id, platform_user, node, kind, resource_ids_json, priority, status,
                    task_name, created_at, expires_at, grace_ends_at, share_mode, vram_gb
             FROM leases
-            WHERE status != 'RELEASED'
+            WHERE status NOT IN ('RELEASED', 'QUEUED')
             ORDER BY created_at ASC, rowid ASC
             "#,
         )?;
         let rows = stmt.query_map([], row_to_lease)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
+    }
+
+    /// 查询当前排队中的轻量队列条目（按 FIFO 创建顺序）
+    pub fn list_queued_leases(&self) -> Result<Vec<Lease>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT lease_id, platform_user, node, kind, resource_ids_json, priority, status,
+                   task_name, created_at, expires_at, grace_ends_at, share_mode, vram_gb
+            FROM leases
+            WHERE status = 'QUEUED'
+            ORDER BY created_at ASC, rowid ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], row_to_lease)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// 检查是否有其他用户的未过期排队请求正在等待该租约所持有的资源
+    pub fn has_waiting_queue_for_lease(&self, lease: &Lease, now: DateTime<Utc>) -> Result<bool> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT platform_user, kind, node, resource_ids_json, expires_at, queue_params_json
+            FROM leases
+            WHERE status = 'QUEUED'
+            ORDER BY created_at ASC, rowid ASC
+            "#,
+        )?;
+        let queued_rows: Vec<(String, String, String, String, String, Option<String>)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        if queued_rows.is_empty() {
+            return Ok(false);
+        }
+
+        let node_resources: BTreeMap<String, Resource> = self
+            .list_resources(Some(&lease.kind))?
+            .into_iter()
+            .filter(|r| r.node == lease.node)
+            .map(|r| (r.resource_id.clone(), r))
+            .collect();
+
+        for (q_user, q_kind, q_node, q_rids_json, q_exp_str, q_params_json) in queued_rows {
+            if q_user == lease.platform_user || q_kind != lease.kind {
+                continue;
+            }
+            let q_exp = DateTime::parse_from_rfc3339(&q_exp_str)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or(now);
+            if q_exp <= now {
+                continue;
+            }
+            let parsed_params: Option<RequestParams> = q_params_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            if let Some(params) = parsed_params {
+                if let Some(pref) = &params.preferred_node {
+                    if pref != &lease.node {
+                        continue;
+                    }
+                }
+                if let Some(wanted_ids) = params.resource_ids.as_ref().filter(|v| !v.is_empty()) {
+                    if !wanted_ids.iter().any(|id| lease.resource_ids.contains(id)) {
+                        continue;
+                    }
+                }
+                if !params.label_selector.is_empty() {
+                    let any_match = lease.resource_ids.iter().any(|rid| {
+                        node_resources
+                            .get(rid)
+                            .is_some_and(|res| labels_match(&res.labels, &params.label_selector))
+                    });
+                    if !any_match {
+                        continue;
+                    }
+                }
+                return Ok(true);
+            } else {
+                if !q_node.is_empty() && q_node != lease.node {
+                    continue;
+                }
+                let q_rids: Vec<String> = serde_json::from_str(&q_rids_json).unwrap_or_default();
+                if !q_rids.is_empty() && !q_rids.iter().any(|id| lease.resource_ids.contains(id)) {
+                    continue;
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// 查询租约历史（包含已释放与当前活跃记录，按创建时间倒序）
@@ -577,6 +686,18 @@ impl LeaseStore {
         if req.count == 0 {
             return Err(anyhow!("requested resource count must be >= 1"));
         }
+        if req.duration_secs > MAX_LEASE_DURATION_SECS {
+            return Err(anyhow!(
+                "requested lease duration exceeds maximum allowed ({} hours)",
+                MAX_LEASE_DURATION_SECS / 3600
+            ));
+        }
+        if req.task_name.chars().count() > MAX_TASK_NAME_CHARS {
+            return Err(anyhow!(
+                "task_name exceeds maximum length of {} characters",
+                MAX_TASK_NAME_CHARS
+            ));
+        }
         if req.share_mode == ShareMode::Exclusive && req.vram_gb.is_some() {
             return Err(anyhow!(
                 "vram_gb is only applicable when share_mode is SHARED"
@@ -584,8 +705,12 @@ impl LeaseStore {
         }
 
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let scoped_idem_key = req
+            .idempotency_key
+            .as_ref()
+            .map(|k| format!("{}::{}", req.platform_user, k));
 
-        if let Some(key) = &req.idempotency_key {
+        if let (Some(raw_key), Some(scoped_key)) = (&req.idempotency_key, &scoped_idem_key) {
             let existing: Option<Lease> = self
                 .conn
                 .query_row(
@@ -593,19 +718,27 @@ impl LeaseStore {
                     SELECT lease_id, platform_user, node, kind, resource_ids_json, priority, status,
                            task_name, created_at, expires_at, grace_ends_at, share_mode, vram_gb
                     FROM leases
-                    WHERE idempotency_key = ?1
+                    WHERE idempotency_key = ?1 OR (idempotency_key = ?2 AND platform_user = ?3)
                     "#,
-                    params![key],
+                    params![scoped_key, raw_key, req.platform_user],
                     row_to_lease,
                 )
                 .optional()?;
             if let Some(lease) = existing {
-                anyhow::ensure!(lease.platform_user == req.platform_user, "idempotency key already in use");
+                let is_queued = lease.status == LeaseStatus::Queued;
+                let is_released = lease.status == LeaseStatus::Released;
                 return Ok(RequestOutcome {
-                    granted: true,
+                    granted: !is_queued && !is_released,
+                    queued: is_queued,
                     lease: Some(lease),
                     preempted_lease_ids: vec![],
-                    message: "Idempotent hit: returned existing lease".into(),
+                    message: if is_queued {
+                        "Idempotent hit: returned existing queued request".into()
+                    } else if is_released {
+                        "Idempotent hit: lease was already released".into()
+                    } else {
+                        "Idempotent hit: returned existing lease".into()
+                    },
                     next_actions: vec![],
                 });
             }
@@ -613,6 +746,7 @@ impl LeaseStore {
 
         let all_resources = self.list_resources(Some(&req.kind))?;
         let active_leases = self.list_active_leases()?;
+        let queued_leases = self.list_queued_leases()?;
         let heartbeats = self.list_node_heartbeats()?;
         let quota: Option<i64> = tx.query_row(
             "SELECT max_concurrent FROM users WHERE platform_user = ?1",
@@ -620,16 +754,19 @@ impl LeaseStore {
             |row| row.get(0),
         ).optional()?;
         if let Some(quota) = quota {
-            let concurrent = active_leases.iter()
+            let concurrent = active_leases
+                .iter()
+                .chain(queued_leases.iter())
                 .filter(|lease| lease.platform_user == req.platform_user)
                 .count();
             if concurrent >= quota.max(1) as usize {
                 return Ok(RequestOutcome {
                     granted: false,
+                    queued: false,
                     lease: None,
                     preempted_lease_ids: vec![],
                     message: "Concurrent lease quota reached".into(),
-                    next_actions: vec!["Release an existing lease or wait for it to expire".into()],
+                    next_actions: vec!["Release an existing lease or cancel a queued request".into()],
                 });
             }
         }
@@ -646,6 +783,7 @@ impl LeaseStore {
             if heartbeats.contains_key(target_node) && !is_node_online(target_node) {
                 return Ok(RequestOutcome {
                     granted: false,
+                    queued: false,
                     lease: None,
                     preempted_lease_ids: vec![],
                     message: format!("Node '{}' is currently OFFLINE (heartbeat timed out)", target_node),
@@ -759,6 +897,7 @@ impl LeaseStore {
             if !missing.is_empty() {
                 return Ok(RequestOutcome {
                     granted: false,
+                    queued: false,
                     lease: None,
                     preempted_lease_ids: vec![],
                     message: format!(
@@ -769,26 +908,29 @@ impl LeaseStore {
                 });
             }
             if !blocked.is_empty() {
-                return Ok(RequestOutcome {
-                    granted: false,
-                    lease: None,
-                    preempted_lease_ids: vec![],
-                    message: format!(
-                        "Requested resource(s) on '{}' are busy: {}",
-                        target_node,
-                        blocked.join("; ")
-                    ),
-                    next_actions: vec![
-                        "Wait for current lease to expire, request SHARED mode if compatible, or pick another free node/GPU".into(),
-                    ],
-                });
+                if !req.wait_if_busy {
+                    return Ok(RequestOutcome {
+                        granted: false,
+                        queued: false,
+                        lease: None,
+                        preempted_lease_ids: vec![],
+                        message: format!(
+                            "Requested resource(s) on '{}' are busy: {}",
+                            target_node,
+                            blocked.join("; ")
+                        ),
+                        next_actions: vec![
+                            "Wait for current lease to expire, set wait_if_busy=true to queue, or pick another free node/GPU".into(),
+                        ],
+                    });
+                }
+            } else {
+                chosen = Some((
+                    target_node.clone(),
+                    explicit_ids.clone(),
+                    to_preempt.into_iter().collect(),
+                ));
             }
-
-            chosen = Some((
-                target_node.clone(),
-                explicit_ids.clone(),
-                to_preempt.into_iter().collect(),
-            ));
         } else {
             // 分支 B：按数量自动分配（如传了 preferred_node 则仅在该机内选卡）；
             // 跨节点遍历优选：先最小化被抢占 Spot 租约数，再最小化跨拓扑组数，
@@ -897,8 +1039,118 @@ impl LeaseStore {
         }
 
         let Some((node, resource_ids, preempted_ids)) = chosen else {
+            if req.wait_if_busy {
+                if req.priority == Priority::Spot {
+                    return Ok(RequestOutcome {
+                        granted: false,
+                        queued: false,
+                        lease: None,
+                        preempted_lease_ids: vec![],
+                        message: "Spot priority requests cannot enter the wait queue".into(),
+                        next_actions: vec!["Use priority='normal' with wait_if_busy=true to queue".into()],
+                    });
+                }
+                let has_matching_capacity = by_node
+                    .values()
+                    .any(|resources| resources.len() >= req.count);
+                if !has_matching_capacity {
+                    return Ok(RequestOutcome {
+                        granted: false,
+                        queued: false,
+                        lease: None,
+                        preempted_lease_ids: vec![],
+                        message: format!(
+                            "Cannot queue: no online node has {} matching '{}' resources in total",
+                            req.count, req.kind
+                        ),
+                        next_actions: vec![
+                            "Call resource_overview() to verify available nodes and resource counts"
+                                .into(),
+                        ],
+                    });
+                }
+
+                let nanos = now.timestamp_nanos_opt().unwrap_or(0);
+                let base_id = format!("ls_{nanos}");
+                let mut lease_id = base_id.clone();
+                let mut suffix = 1;
+                while self.get_lease(&lease_id)?.is_some() {
+                    lease_id = format!("{base_id}_{suffix}");
+                    suffix += 1;
+                }
+                let ttl_secs = req
+                    .queue_ttl_secs
+                    .unwrap_or(DEFAULT_QUEUE_TTL_SECS)
+                    .clamp(60, MAX_QUEUE_TTL_SECS);
+                let queue_expires_at = now
+                    .checked_add_signed(Duration::seconds(ttl_secs))
+                    .ok_or_else(|| anyhow!("queue ttl overflows timestamp range"))?;
+
+                let queued_lease = Lease {
+                    lease_id: lease_id.clone(),
+                    platform_user: req.platform_user.clone(),
+                    node: req.preferred_node.clone().unwrap_or_default(),
+                    kind: req.kind.clone(),
+                    resource_ids: req.resource_ids.clone().unwrap_or_default(),
+                    priority: req.priority,
+                    share_mode: req.share_mode,
+                    vram_gb: req.vram_gb,
+                    status: LeaseStatus::Queued,
+                    task_name: req.task_name.clone(),
+                    created_at: now,
+                    expires_at: queue_expires_at,
+                    grace_ends_at: queue_expires_at,
+                };
+                let queue_params_json = serde_json::to_string(req)?;
+                tx.execute(
+                    r#"
+                    INSERT INTO leases (
+                        lease_id, idempotency_key, platform_user, node, kind, resource_ids_json,
+                        priority, status, task_name, created_at, expires_at, grace_ends_at,
+                        share_mode, vram_gb, queue_params_json
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    "#,
+                    params![
+                        queued_lease.lease_id,
+                        scoped_idem_key,
+                        queued_lease.platform_user,
+                        queued_lease.node,
+                        queued_lease.kind,
+                        serde_json::to_string(&queued_lease.resource_ids)?,
+                        queued_lease.priority.as_i64(),
+                        queued_lease.status.as_str(),
+                        queued_lease.task_name,
+                        queued_lease.created_at.to_rfc3339(),
+                        queued_lease.expires_at.to_rfc3339(),
+                        queued_lease.grace_ends_at.to_rfc3339(),
+                        queued_lease.share_mode.as_str(),
+                        queued_lease.vram_gb.map(i64::from),
+                        queue_params_json,
+                    ],
+                )?;
+                tx.commit()?;
+                return Ok(RequestOutcome {
+                    granted: false,
+                    queued: true,
+                    lease: Some(queued_lease.clone()),
+                    preempted_lease_ids: vec![],
+                    message: format!(
+                        "Resources busy; queued in FIFO wait queue (expires at {})",
+                        queue_expires_at.to_rfc3339()
+                    ),
+                    next_actions: vec![
+                        "Poll resource_overview() to check when this lease promotes to ACTIVE"
+                            .into(),
+                        format!(
+                            "Call resource_release(lease_id='{}') to cancel queued request",
+                            queued_lease.lease_id
+                        ),
+                    ],
+                });
+            }
             return Ok(RequestOutcome {
                 granted: false,
+                queued: false,
                 lease: None,
                 preempted_lease_ids: vec![],
                 message: format!(
@@ -907,7 +1159,7 @@ impl LeaseStore {
                 ),
                 next_actions: vec![
                     "Call resource_overview() to inspect active leases and remaining time".into(),
-                    "Reduce count, relax label_selector, or retry after active leases expire"
+                    "Set wait_if_busy=true to join the FIFO wait queue, or retry after active leases expire"
                         .into(),
                 ],
             });
@@ -969,7 +1221,7 @@ impl LeaseStore {
             "#,
             params![
                 lease.lease_id,
-                req.idempotency_key,
+                scoped_idem_key,
                 lease.platform_user,
                 lease.node,
                 lease.kind,
@@ -987,7 +1239,7 @@ impl LeaseStore {
         tx.commit()?;
 
         let mut next_actions = vec![format!(
-            "Run `gpu-lease-wait --lease-file /run/gpu-leases/$USER.json --lease-id {}` in background to receive expiry/preemption events",
+            "Optional (on the GPU node): run `gpu-lease-wait --lease-file /run/gpu-leases/$USER.json --lease-id {}` to watch local expiry/preemption events; remote MCP users can simply call `resource_renew` or `resource_release` before expiry",
             lease.lease_id
         )];
         if !preempted_ids.is_empty() {
@@ -1005,6 +1257,7 @@ impl LeaseStore {
 
         Ok(RequestOutcome {
             granted: true,
+            queued: false,
             lease: Some(lease),
             preempted_lease_ids: preempted_ids,
             message: "Lease granted".into(),
@@ -1021,11 +1274,26 @@ impl LeaseStore {
         let lease = self
             .get_lease(lease_id)?
             .ok_or_else(|| anyhow!("lease not found: {lease_id}"))?;
-        if matches!(lease.status, LeaseStatus::Preempted | LeaseStatus::Released) {
+        if matches!(
+            lease.status,
+            LeaseStatus::Queued | LeaseStatus::Preempted | LeaseStatus::Released
+        ) {
             return Err(anyhow!(
                 "lease {} cannot be renewed in status {:?}",
                 lease_id,
                 lease.status
+            ));
+        }
+        if add_secs > MAX_LEASE_DURATION_SECS {
+            return Err(anyhow!(
+                "renewal duration exceeds maximum allowed ({} hours)",
+                MAX_LEASE_DURATION_SECS / 3600
+            ));
+        }
+        if self.has_waiting_queue_for_lease(&lease, now)? {
+            return Err(anyhow!(
+                "cannot renew lease {}: another user is waiting in queue for this resource",
+                lease_id
             ));
         }
 
@@ -1039,6 +1307,13 @@ impl LeaseStore {
         let new_expires = base
             .checked_add_signed(add_duration)
             .ok_or_else(|| anyhow!("renewed lease expiry overflows timestamp range"))?;
+        let max_allowed_expires = now + Duration::seconds(MAX_LEASE_TOTAL_REMAINING_SECS);
+        if new_expires > max_allowed_expires {
+            return Err(anyhow!(
+                "renewed lease expiry exceeds maximum total horizon ({} hours from now)",
+                MAX_LEASE_TOTAL_REMAINING_SECS / 3600
+            ));
+        }
         let new_grace = new_expires
             .checked_add_signed(lease.grace_ends_at - lease.expires_at)
             .ok_or_else(|| anyhow!("renewed lease grace deadline overflows timestamp range"))?;
@@ -1064,7 +1339,10 @@ impl LeaseStore {
         let lease = self
             .get_lease(lease_id)?
             .ok_or_else(|| anyhow!("lease not found: {lease_id}"))?;
-        if matches!(lease.status, LeaseStatus::Preempted | LeaseStatus::Released) {
+        if matches!(
+            lease.status,
+            LeaseStatus::Queued | LeaseStatus::Preempted | LeaseStatus::Released
+        ) {
             return Err(anyhow!(
                 "lease {} cannot be adjusted in status {:?}",
                 lease_id,
@@ -1194,16 +1472,332 @@ impl LeaseStore {
 
     pub fn release_lease(&self, lease_id: &str) -> Result<bool> {
         let changed = self.conn.execute(
-            "UPDATE leases SET status = 'RELEASED' WHERE lease_id = ?1 AND status != 'RELEASED'",
+            "UPDATE leases SET status = 'RELEASED', queue_params_json = NULL WHERE lease_id = ?1 AND status != 'RELEASED'",
             params![lease_id],
         )?;
         Ok(changed > 0)
     }
 
+    /// 释放租约（或取消排队）并立即尝试按 FIFO 顺位晋升等待队列中的下一位
+    pub fn release_lease_and_promote(
+        &self,
+        lease_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(bool, Vec<Lease>)> {
+        let released = self.release_lease(lease_id)?;
+        let promoted = if released {
+            self.promote_wait_queue(now)?
+        } else {
+            vec![]
+        };
+        Ok((released, promoted))
+    }
+
+    /// 清理超时排队项，并按 FIFO 顺序将可满足的排队请求自动晋升为 ACTIVE 租约
+    pub fn promote_wait_queue(&self, now: DateTime<Utc>) -> Result<Vec<Lease>> {
+        let queued = self.list_queued_leases()?;
+        for q in &queued {
+            if now >= q.expires_at {
+                let _ = self.conn.execute(
+                    "UPDATE leases SET status = 'RELEASED', queue_params_json = NULL WHERE lease_id = ?1 AND status = 'QUEUED'",
+                    params![q.lease_id],
+                );
+            }
+        }
+
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT lease_id, queue_params_json
+            FROM leases
+            WHERE status = 'QUEUED'
+            ORDER BY created_at ASC, rowid ASC
+            "#,
+        )?;
+        let entries: Vec<(String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut promoted = Vec::new();
+        for (lease_id, params_json) in entries {
+            let Some(raw) = params_json else {
+                continue;
+            };
+            let Ok(req) = serde_json::from_str::<RequestParams>(&raw) else {
+                continue;
+            };
+            if let Some(active) = self.try_promote_single_queued(&lease_id, &req, now)? {
+                promoted.push(active);
+            }
+        }
+        Ok(promoted)
+    }
+
+    fn try_promote_single_queued(
+        &self,
+        lease_id: &str,
+        req: &RequestParams,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Lease>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let all_resources = self.list_resources(Some(&req.kind))?;
+        let active_leases = self.list_active_leases()?;
+        let heartbeats = self.list_node_heartbeats()?;
+        let telemetry_map = self.list_resource_telemetry()?;
+
+        let is_node_online = |node: &str| -> bool {
+            heartbeats
+                .get(node)
+                .map(|ts| now - *ts <= Duration::seconds(NODE_OFFLINE_SECS))
+                .unwrap_or(true)
+        };
+
+        let mut occupied: BTreeMap<(String, String), Vec<Lease>> = BTreeMap::new();
+        for lease in &active_leases {
+            if lease.kind != req.kind {
+                continue;
+            }
+            for rid in &lease.resource_ids {
+                occupied
+                    .entry((lease.node.clone(), rid.clone()))
+                    .or_default()
+                    .push(lease.clone());
+            }
+        }
+
+        let mut by_node: BTreeMap<String, Vec<Resource>> = BTreeMap::new();
+        for res in all_resources {
+            if !is_node_online(&res.node) {
+                continue;
+            }
+            if let Some(node_filter) = &req.preferred_node {
+                if &res.node != node_filter {
+                    continue;
+                }
+            }
+            if !labels_match(&res.labels, &req.label_selector) {
+                continue;
+            }
+            by_node.entry(res.node.clone()).or_default().push(res);
+        }
+
+        let can_preempt = |holder: &Lease| {
+            holder.priority == Priority::Spot
+                && req.priority > Priority::Spot
+                && holder.status.allows_new_open()
+        };
+        let has_unregistered_procs = |node: &str, rid: &str, holders: &[Lease]| -> bool {
+            holders.is_empty()
+                && telemetry_map
+                    .get(&(node.to_string(), req.kind.clone(), rid.to_string()))
+                    .is_some_and(|t| !t.processes.is_empty())
+        };
+
+        let mut chosen: Option<(String, Vec<String>, Vec<String>)> = None;
+        if let Some(explicit_ids) = req.resource_ids.as_ref().filter(|v| !v.is_empty()) {
+            if let Some(target_node) = &req.preferred_node {
+                let node_resources = by_node.get(target_node).cloned().unwrap_or_default();
+                let resource_by_id: BTreeMap<&str, &Resource> = node_resources
+                    .iter()
+                    .map(|r| (r.resource_id.as_str(), r))
+                    .collect();
+                let mut ok = true;
+                let mut to_preempt = BTreeSet::new();
+                for rid in explicit_ids {
+                    let Some(res) = resource_by_id.get(rid.as_str()).copied() else {
+                        ok = false;
+                        break;
+                    };
+                    let holders = occupied
+                        .get(&(target_node.clone(), rid.clone()))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    if has_unregistered_procs(target_node, rid, holders) {
+                        ok = false;
+                        break;
+                    }
+                    match evaluate_resource_fit(res, holders, req, true, &can_preempt) {
+                        Ok(pids) => {
+                            for pid in pids {
+                                to_preempt.insert(pid);
+                            }
+                        }
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    chosen = Some((
+                        target_node.clone(),
+                        explicit_ids.clone(),
+                        to_preempt.into_iter().collect(),
+                    ));
+                }
+            }
+        } else {
+            for allow_preempt in [false, true] {
+                let mut best: Option<((usize, usize, usize), String, Vec<String>, Vec<String>)> =
+                    None;
+                for (node, resources) in &by_node {
+                    let mut eligible: Vec<&Resource> = Vec::new();
+                    let mut preempt_by_rid: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+                    let mut shared_in_use: BTreeSet<&str> = BTreeSet::new();
+                    for res in resources {
+                        let holders = occupied
+                            .get(&(node.clone(), res.resource_id.clone()))
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        if has_unregistered_procs(node, &res.resource_id, holders) {
+                            continue;
+                        }
+                        if let Ok(preempt_ids) =
+                            evaluate_resource_fit(res, holders, req, allow_preempt, &can_preempt)
+                        {
+                            if req.share_mode == ShareMode::Shared
+                                && holders
+                                    .iter()
+                                    .any(|h| !(allow_preempt && can_preempt(h)))
+                            {
+                                shared_in_use.insert(res.resource_id.as_str());
+                            }
+                            preempt_by_rid.insert(res.resource_id.as_str(), preempt_ids);
+                            eligible.push(res);
+                        }
+                    }
+                    if eligible.len() < req.count {
+                        continue;
+                    }
+                    let picked = if req.share_mode == ShareMode::Shared && !shared_in_use.is_empty()
+                    {
+                        let shared_cands: Vec<&Resource> = eligible
+                            .iter()
+                            .copied()
+                            .filter(|r| shared_in_use.contains(r.resource_id.as_str()))
+                            .collect();
+                        if shared_cands.len() >= req.count {
+                            pick_topology_aware(&shared_cands, req.count)
+                        } else {
+                            let fresh_cands: Vec<&Resource> = eligible
+                                .iter()
+                                .copied()
+                                .filter(|r| !shared_in_use.contains(r.resource_id.as_str()))
+                                .collect();
+                            let mut combined: Vec<String> = shared_cands
+                                .iter()
+                                .map(|r| r.resource_id.clone())
+                                .collect();
+                            combined.extend(pick_topology_aware(
+                                &fresh_cands,
+                                req.count - combined.len(),
+                            ));
+                            combined
+                        }
+                    } else {
+                        pick_topology_aware(&eligible, req.count)
+                    };
+                    let mut to_preempt = BTreeSet::new();
+                    let mut topo_groups_used = BTreeSet::new();
+                    let mut fresh_converted = 0usize;
+                    for rid in &picked {
+                        if let Some(pids) = preempt_by_rid.get(rid.as_str()) {
+                            for pid in pids {
+                                to_preempt.insert(pid.clone());
+                            }
+                        }
+                        if let Some(res) = resources.iter().find(|r| &r.resource_id == rid) {
+                            topo_groups_used.insert(res.topo_group.as_str());
+                        }
+                        if req.share_mode == ShareMode::Shared
+                            && !shared_in_use.contains(rid.as_str())
+                        {
+                            fresh_converted += 1;
+                        }
+                    }
+                    let score = (to_preempt.len(), topo_groups_used.len(), fresh_converted);
+                    if best
+                        .as_ref()
+                        .map(|(best_score, _, _, _)| score < *best_score)
+                        .unwrap_or(true)
+                    {
+                        best = Some((
+                            score,
+                            node.clone(),
+                            picked,
+                            to_preempt.into_iter().collect(),
+                        ));
+                    }
+                }
+                if let Some((_, node, picked, preempted)) = best {
+                    chosen = Some((node, picked, preempted));
+                    break;
+                }
+            }
+        }
+
+        let Some((node, resource_ids, preempted_ids)) = chosen else {
+            return Ok(None);
+        };
+
+        let preempt_grace_end = now + Duration::seconds(DEFAULT_SPOT_PREEMPT_GRACE_SECS);
+        for pid in &preempted_ids {
+            tx.execute(
+                "UPDATE leases SET status = 'PREEMPTED', grace_ends_at = ?2 WHERE lease_id = ?1",
+                params![pid, preempt_grace_end.to_rfc3339()],
+            )?;
+        }
+
+        let duration = Duration::try_seconds(req.duration_secs.clamp(60, MAX_LEASE_DURATION_SECS))
+            .ok_or_else(|| anyhow!("queued lease duration out of range"))?;
+        let expires_at = now + duration;
+        let grace_secs = if req.priority == Priority::Spot {
+            DEFAULT_SPOT_PREEMPT_GRACE_SECS
+        } else {
+            DEFAULT_NORMAL_GRACE_SECS
+        };
+        let grace_ends_at = expires_at + Duration::seconds(grace_secs);
+
+        let updated = tx.execute(
+            r#"
+            UPDATE leases
+            SET status = 'ACTIVE',
+                node = ?2,
+                resource_ids_json = ?3,
+                expires_at = ?4,
+                grace_ends_at = ?5,
+                queue_params_json = NULL
+            WHERE lease_id = ?1 AND status = 'QUEUED'
+            "#,
+            params![
+                lease_id,
+                node,
+                serde_json::to_string(&resource_ids)?,
+                expires_at.to_rfc3339(),
+                grace_ends_at.to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        self.get_lease(lease_id)
+    }
+
     pub fn tick(&self, now: DateTime<Utc>) -> Result<Vec<Lease>> {
-        let leases = self.list_active_leases()?;
         let mut transitioned = Vec::new();
 
+        for mut q in self.list_queued_leases()? {
+            if now >= q.expires_at {
+                self.conn.execute(
+                    "UPDATE leases SET status = 'RELEASED', queue_params_json = NULL WHERE lease_id = ?1 AND status = 'QUEUED'",
+                    params![q.lease_id],
+                )?;
+                q.status = LeaseStatus::Released;
+                transitioned.push(q);
+            }
+        }
+
+        let leases = self.list_active_leases()?;
         for mut lease in leases {
             let next_status = match lease.status {
                 LeaseStatus::Preempted => {
@@ -1233,7 +1827,7 @@ impl LeaseStore {
                         None
                     }
                 }
-                LeaseStatus::Released => None,
+                LeaseStatus::Queued | LeaseStatus::Released => None,
             };
 
             if let Some(new_st) = next_status {
@@ -1245,6 +1839,12 @@ impl LeaseStore {
                 transitioned.push(lease);
             }
         }
+
+        if !self.list_queued_leases()?.is_empty() {
+            let promoted = self.promote_wait_queue(now)?;
+            transitioned.extend(promoted);
+        }
+
         Ok(transitioned)
     }
 }
@@ -1495,6 +2095,8 @@ mod tests {
                     share_mode: ShareMode::Exclusive,
                     vram_gb: None,
                     idempotency_key: Some("spot-1".into()),
+                    wait_if_busy: false,
+                    queue_ttl_secs: None,
                 },
                 t0,
             )
@@ -1518,6 +2120,8 @@ mod tests {
                     share_mode: ShareMode::Exclusive,
                     vram_gb: None,
                     idempotency_key: Some("req-zs-1".into()),
+                    wait_if_busy: false,
+                    queue_ttl_secs: None,
                 },
                 t0 + Duration::seconds(10),
             )
@@ -1555,6 +2159,8 @@ mod tests {
                     share_mode: ShareMode::Exclusive,
                     vram_gb: None,
                     idempotency_key: None,
+                    wait_if_busy: false,
+                    queue_ttl_secs: None,
                 },
                 t0,
             )
@@ -1597,6 +2203,8 @@ mod tests {
                     share_mode: ShareMode::Exclusive,
                     vram_gb: None,
                     idempotency_key: None,
+                    wait_if_busy: false,
+                    queue_ttl_secs: None,
                 },
                 t0,
             )
@@ -1621,6 +2229,8 @@ mod tests {
                     share_mode: ShareMode::Exclusive,
                     vram_gb: None,
                     idempotency_key: None,
+                    wait_if_busy: false,
+                    queue_ttl_secs: None,
                 },
                 t0 + Duration::seconds(5),
             )
@@ -1672,6 +2282,8 @@ mod tests {
                     share_mode: ShareMode::Exclusive,
                     vram_gb: None,
                     idempotency_key: None,
+                    wait_if_busy: false,
+                    queue_ttl_secs: None,
                 },
                 later,
             )

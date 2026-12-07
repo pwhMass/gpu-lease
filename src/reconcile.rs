@@ -167,6 +167,35 @@ where
     U: Fn(&str) -> Option<u32>,
     P: Fn(u32) -> Option<u32>,
 {
+    plan_gpu_evictions_with_exempt_uids(
+        node,
+        leases,
+        processes,
+        now,
+        &BTreeSet::new(),
+        resolve_linux_user,
+        resolve_user_uid,
+        resolve_pid_uid,
+    )
+}
+
+/// 同 `plan_gpu_evictions_with_owners`，但允许通过配置注入豁免驱逐的 UID 集合（如 `root` UID 0 或基础服务账号）
+#[allow(clippy::too_many_arguments)]
+pub fn plan_gpu_evictions_with_exempt_uids<F, U, P>(
+    node: &str,
+    leases: &[Lease],
+    processes: &[GpuProcess],
+    now: DateTime<Utc>,
+    exempt_uids: &BTreeSet<u32>,
+    resolve_linux_user: F,
+    resolve_user_uid: U,
+    resolve_pid_uid: P,
+) -> Vec<u32>
+where
+    F: Fn(&str, &str) -> String,
+    U: Fn(&str) -> Option<u32>,
+    P: Fn(u32) -> Option<u32>,
+{
     let mut held_gpus: BTreeSet<&str> = BTreeSet::new();
     let mut held_gpu_uids: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
 
@@ -190,11 +219,15 @@ where
 
     let mut protected_pids: BTreeSet<u32> = BTreeSet::new();
     for process in processes {
-        if !held_gpus.contains(process.gpu_id.as_str()) {
-            continue;
-        }
         match resolve_pid_uid(process.pid) {
+            // 配置化豁免名单（例如由 agent.env 的 GPU_LEASE_EVICT_EXEMPT_USERS 注入 root）
+            Some(pid_uid) if exempt_uids.contains(&pid_uid) => {
+                protected_pids.insert(process.pid);
+            }
             Some(pid_uid) => {
+                if !held_gpus.contains(process.gpu_id.as_str()) {
+                    continue;
+                }
                 let allowed_uids = held_gpu_uids.get(process.gpu_id.as_str());
                 if allowed_uids.is_some_and(|uids| uids.contains(&pid_uid)) {
                     protected_pids.insert(process.pid);
@@ -202,7 +235,9 @@ where
             }
             None => {
                 // 无法解析 PID 归属且该卡有合法租约时保守放行，避免误杀
-                protected_pids.insert(process.pid);
+                if held_gpus.contains(process.gpu_id.as_str()) {
+                    protected_pids.insert(process.pid);
+                }
             }
         }
     }
@@ -323,5 +358,39 @@ mod tests {
         assert!(!plans[0]
             .command_args
             .contains(&"DeviceAllow=/dev/nvidia0 rwm".to_string()));
+    }
+
+    #[test]
+    fn test_configurable_evict_exempt_uids_protects_root_and_evicts_others() {
+        let now = Utc::now();
+        let procs = vec![
+            GpuProcess {
+                gpu_id: "0".into(),
+                pid: 100,
+                used_mem_mib: 1024,
+            },
+            GpuProcess {
+                gpu_id: "0".into(),
+                pid: 200,
+                used_mem_mib: 512,
+            },
+        ];
+        let mut exempt = BTreeSet::new();
+        exempt.insert(0u32);
+        let to_evict = plan_gpu_evictions_with_exempt_uids(
+            "node-a",
+            &[],
+            &procs,
+            now,
+            &exempt,
+            |u, _| u.to_string(),
+            |_| None,
+            |pid| match pid {
+                100 => Some(0),
+                200 => Some(1001),
+                _ => None,
+            },
+        );
+        assert_eq!(to_evict, vec![200]);
     }
 }

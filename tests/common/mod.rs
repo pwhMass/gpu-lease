@@ -26,6 +26,8 @@ pub fn request(user: &str) -> RequestParams {
         share_mode: ShareMode::Exclusive,
         vram_gb: None,
         idempotency_key: None,
+        wait_if_busy: false,
+        queue_ttl_secs: None,
     }
 }
 
