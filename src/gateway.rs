@@ -438,7 +438,8 @@ fn enrich_wake_hint(
 ) {
     let wake_at = match lease.status {
         LeaseStatus::Active | LeaseStatus::ExpiringSoon => {
-            let lead = chrono::Duration::seconds(600);
+            let total_secs = (lease.expires_at - lease.created_at).num_seconds().max(0);
+            let lead = chrono::Duration::seconds(600.min(total_secs / 3));
             if lease.expires_at - now > lead {
                 lease.expires_at - lead
             } else {
@@ -922,11 +923,32 @@ struct WaitLeaseQuery {
     watch_token: Option<String>,
     /// 可选：传 "stream" 启用单连接流式阻塞（25s 空白保活，事件发生时输出完整 JSON 并退出）
     mode: Option<String>,
+    /// 可选：忽略已处理的非终态告警状态（逗号分隔，如 "EXPIRING_SOON"），继续阻塞直到下一个状态变化（RELEASED 永不忽略）
+    ignore_status: Option<String>,
+}
+
+fn parse_ignored_statuses(raw: Option<&str>) -> Vec<LeaseStatus> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .filter_map(|part| {
+            let st = LeaseStatus::parse(&part.trim().to_ascii_uppercase())?;
+            if st == LeaseStatus::Released {
+                None
+            } else {
+                Some(st)
+            }
+        })
+        .collect()
 }
 
 enum WaitCheck {
     Ready(ActionPayload),
-    Pending { seen_queued: bool },
+    Pending {
+        seen_queued: bool,
+        last_status: &'static str,
+    },
     NotFound,
     Forbidden,
     Internal(String),
@@ -937,6 +959,7 @@ fn evaluate_wait_step(
     lease_id: &str,
     auth_user: Option<&UserRecord>,
     mut seen_queued: bool,
+    ignored: &[LeaseStatus],
 ) -> WaitCheck {
     let store = state.store.lock().expect("lock store");
     let now = Utc::now();
@@ -948,7 +971,7 @@ fn evaluate_wait_step(
                     return WaitCheck::Forbidden;
                 }
             }
-            if lease.status.requires_agent_attention() {
+            if lease.status.requires_agent_attention() && !ignored.contains(&lease.status) {
                 let can_renew = store.can_renew_lease(&lease, now).unwrap_or(false);
                 WaitCheck::Ready(ActionPayload::from_lease(&lease, now, can_renew))
             } else if seen_queued && lease.status == LeaseStatus::Active {
@@ -962,7 +985,10 @@ fn evaluate_wait_step(
                 if lease.status == LeaseStatus::Queued {
                     seen_queued = true;
                 }
-                WaitCheck::Pending { seen_queued }
+                WaitCheck::Pending {
+                    seen_queued,
+                    last_status: lease.status.as_str(),
+                }
             }
         }
         Err(e) => WaitCheck::Internal(e.to_string()),
@@ -992,10 +1018,11 @@ async fn api_wait_lease(
     };
 
     let mut seen_queued = query.was_queued;
+    let ignored = parse_ignored_statuses(query.ignore_status.as_deref());
 
     // stream 模式：先同步校验存在性与权限，再进入单连接空白保活流
     if query.mode.as_deref() == Some("stream") {
-        match evaluate_wait_step(&state, &id, auth_user.as_ref(), seen_queued) {
+        match evaluate_wait_step(&state, &id, auth_user.as_ref(), seen_queued, &ignored) {
             WaitCheck::NotFound => {
                 return (
                     StatusCode::NOT_FOUND,
@@ -1018,7 +1045,9 @@ async fn api_wait_lease(
                     .into_response();
             }
             WaitCheck::Ready(payload) => return Json(payload).into_response(),
-            WaitCheck::Pending { seen_queued: sq } => {
+            WaitCheck::Pending {
+                seen_queued: sq, ..
+            } => {
                 seen_queued = sq;
             }
         }
@@ -1033,7 +1062,8 @@ async fn api_wait_lease(
                 tokio::pin!(notified);
                 notified.as_mut().enable();
 
-                match evaluate_wait_step(&state_bg, &id_bg, auth_user.as_ref(), seen_queued) {
+                match evaluate_wait_step(&state_bg, &id_bg, auth_user.as_ref(), seen_queued, &ignored)
+                {
                     WaitCheck::Ready(payload) => {
                         if let Ok(mut bytes) = serde_json::to_vec(&payload) {
                             bytes.push(b'\n');
@@ -1041,7 +1071,9 @@ async fn api_wait_lease(
                         }
                         break;
                     }
-                    WaitCheck::Pending { seen_queued: sq } => {
+                    WaitCheck::Pending {
+                        seen_queued: sq, ..
+                    } => {
                         seen_queued = sq;
                     }
                     WaitCheck::NotFound => {
@@ -1090,35 +1122,39 @@ async fn api_wait_lease(
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        match evaluate_wait_step(&state, &id, auth_user.as_ref(), seen_queued) {
-            WaitCheck::NotFound => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({"error": format!("lease '{}' not found", id)})),
-                )
-                    .into_response();
-            }
-            WaitCheck::Forbidden => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({"error": "not lease owner"})),
-                )
-                    .into_response();
-            }
-            WaitCheck::Internal(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": e})),
-                )
-                    .into_response();
-            }
-            WaitCheck::Ready(payload) => return Json(payload).into_response(),
-            WaitCheck::Pending { seen_queued: sq } => {
-                seen_queued = sq;
-            }
-        }
+        let last_status =
+            match evaluate_wait_step(&state, &id, auth_user.as_ref(), seen_queued, &ignored) {
+                WaitCheck::NotFound => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"error": format!("lease '{}' not found", id)})),
+                    )
+                        .into_response();
+                }
+                WaitCheck::Forbidden => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"error": "not lease owner"})),
+                    )
+                        .into_response();
+                }
+                WaitCheck::Internal(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": e})),
+                    )
+                        .into_response();
+                }
+                WaitCheck::Ready(payload) => return Json(payload).into_response(),
+                WaitCheck::Pending {
+                    seen_queued: sq,
+                    last_status,
+                } => {
+                    seen_queued = sq;
+                    last_status
+                }
+            };
 
-        let last_status = if seen_queued { "QUEUED" } else { "ACTIVE" };
         tokio::select! {
             _ = notified.as_mut() => continue,
             _ = tokio::time::sleep_until(deadline) => {
@@ -1217,7 +1253,7 @@ Lab GPU & resource lease scheduler (gpu-lease). Follow this workflow:
 2. Request before use: call `resource_request` before running any GPU job. `share_mode` defaults to `\"exclusive\"` (whole-GPU ownership — just omit `share_mode` for normal use); only pass optional `share_mode=\"shared\"` with `vram_gb` when explicitly co-sharing a GPU for light debugging or small inference. Use `priority=\"normal\"` for regular jobs or `\"spot\"` for preemptible idle jobs. Pass a stable `idempotency_key` when retrying.
 3. Targeting: filter by GPU model with `label_selector` (e.g. `{\"model\": \"RTX PRO 6000\"}`) or pin exact GPUs with `preferred_node` + `resource_ids`.
 4. Wait queue: if matching GPUs are busy, set `wait_if_busy=true` (optional `queue_ttl_hours`, default 6h, max 24h, auto-cleans abandoned queues) to enter the FIFO queue. A queued response returns `granted=false` with `queued=true` (`lease.status=\"QUEUED\"`), so check `queued` or `lease.status` rather than only `granted`. Waiting caps another user's holder renewals to a 2h finishing budget (auto-extending waiters' queue TTL when used) and auto-promotes on release; check status via `resource_overview` or cancel via `resource_release(lease_id)`.
-5. Lifecycle & wake-up (no extra local binary needed): `resource_request` and `resource_renew` return `recommended_wake_at`, `recommended_wake_after_seconds`, and a read-only single-lease `watch_url` (signed, no Bearer header required). For long regular leases, prefer scheduling a one-shot wake-up with your host's timer/scheduler at `recommended_wake_at` (zero polling, minimal tokens). When you need immediate event-driven blocking (e.g. waiting for `QUEUED -> ACTIVE` promotion, watching a `spot` lease for preemption, or when no host timer is available), run `curl -sSN \"${watch_url}&mode=stream\"` (blocks with whitespace keepalive until the next lease event, outputs JSON and exits 0; on flaky networks omit `&mode=stream` for 30s long-polling returning 204/200). On wake-up, check `resource_overview`, then either `resource_renew` (free when nobody is waiting; up to 2h cumulative finishing extension with optional `reason` when another user is queued) or stop your workload and call `resource_release(lease_id)` immediately when done. (On GPU nodes with `/run/gpu-leases/$USER.json`, optional `gpu-lease-wait` is also available for local scripts.)";
+5. Lifecycle & wake-up (no extra local binary needed): `resource_request` and `resource_renew` return `recommended_wake_at`, `recommended_wake_after_seconds`, and a signed read-only single-lease `watch_url` (no Bearer header required). Default wake-up rule: (a) when `lease.status == \"QUEUED\"`, `lease.priority == \"SPOT\"`, or your host has no timer tool, default directly to `curl -sSN \"${watch_url}&mode=stream\"` (blocks with 25s whitespace keepalive until the next event, outputs JSON and exits 0; after handling `EXPIRING_SOON`, append `&ignore_status=EXPIRING_SOON` if you want to keep waiting for expiry/preemption; on flaky networks omit `&mode=stream` for 30s long-polling returning 204/200); (b) for regular `NORMAL` leases when your host provides a one-shot timer/scheduler, default to scheduling a wake-up at `recommended_wake_at` instead of holding a long connection. Never poll in a `sleep` loop. On wake-up, check `resource_overview`, then either `resource_renew` (free when nobody is waiting; up to 2h cumulative finishing extension with optional `reason` when another user is queued) or stop your workload and call `resource_release(lease_id)` immediately when done. (On GPU nodes with `/run/gpu-leases/$USER.json`, optional `gpu-lease-wait` is also available for local scripts.)";
 
 async fn mcp_handler(
     State(state): State<AppState>,
@@ -2167,5 +2203,76 @@ mod tests {
         assert!(renewed_watch.starts_with(&format!(
             "http://10.0.0.2:8787/api/leases/{lease_b}/wait?watch_token="
         )));
+
+        // 7. ignore_status=EXPIRING_SOON skips EXPIRING_SOON and blocks until RELEASED
+        let path_b_renewed = renewed_watch.strip_prefix("http://10.0.0.2:8787").unwrap();
+        {
+            let store = state.store.lock().unwrap();
+            let future = Utc::now() + chrono::Duration::seconds(7200 - 300);
+            let moved = store.tick(future).unwrap();
+            assert!(moved.iter().any(|l| l.lease_id == lease_b && l.status == LeaseStatus::ExpiringSoon));
+        }
+        // Without ignore_status, returns EXPIRING_SOON immediately
+        let immediate = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("{path_b_renewed}&mode=stream"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(immediate.status(), StatusCode::OK);
+        let imm_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(immediate.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(imm_json["event"], "EXPIRING_SOON");
+
+        // With ignore_status=EXPIRING_SOON, blocks until Bob releases, then returns RELEASED
+        let app_ign = app.clone();
+        let ign_uri = format!("{path_b_renewed}&mode=stream&ignore_status=EXPIRING_SOON");
+        let ign_task = tokio::spawn(async move {
+            let resp = app_ign
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(ign_uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let rel_b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/leases/{lease_b}/release"))
+                    .header("authorization", "Bearer sk-bob")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rel_b.status(), StatusCode::OK);
+
+        let ign_bytes = tokio::time::timeout(Duration::from_secs(3), ign_task)
+            .await
+            .expect("ignore_status stream should wake on RELEASED")
+            .unwrap();
+        let ign_json: Value = serde_json::from_slice(&ign_bytes).unwrap();
+        assert_eq!(ign_json["event"], "RELEASED");
     }
 }

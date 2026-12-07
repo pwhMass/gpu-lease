@@ -76,11 +76,11 @@ claude mcp add --transport http gpu-lease http://<控制面地址>:8787/mcp \
 
 不需要在自己电脑上安装任何额外二进制工具，`resource_request` 与 `resource_renew` 响应自带两套开箱即用的唤醒信息：
 - **定时唤醒（长租约首选）**：返回中的 `recommended_wake_at`（活跃租约为到期前 10 分钟；排队请求为下次复查点）与 `recommended_wake_after_seconds`，直接交给 Agent 宿主的定时唤醒工具（如 `schedule_task`、`schedule`）定一次性闹钟，**零轮询、零 Token 浪费、零断连风险**。
-- **单行 `curl` 事件阻塞订阅（实时等待首选）**：返回中同时附带一个单租约只读签名地址 `watch_url`（无需额外 `Authorization` 头，不可用于续租/释放/查其他租约）。在等待排队晋升（`QUEUED → ACTIVE`）、监听 `spot` 防抢占或无宿主定时器时，直接用每台机器自带的 `curl` 一行阻塞等待：
+- **单行 `curl` 事件阻塞订阅（排队 / `spot` / 无定时器默认首选）**：返回中同时附带一个单租约只读签名地址 `watch_url`（无需额外 `Authorization` 头，不可用于续租/释放/查其他租约）。在等待排队晋升（`QUEUED → ACTIVE`）、监听 `spot` 防抢占或无宿主定时器时，直接用每台机器自带的 `curl` 一行阻塞等待：
   ```bash
   curl -sSN "${watch_url}&mode=stream"
   ```
-  控制面每 25 秒发送 1 字节空白保活，一旦触发到期提醒、抢占、释放或排队晋升，立刻输出完整 JSON 事件并正常退出（exit 0）。若网络环境易抖动，也可省略 `&mode=stream` 使用 30 秒长轮询（无事件返回 `204`，有事件返回 `200` + JSON）。
+  控制面每 25 秒发送 1 字节空白保活，一旦触发到期提醒、抢占、释放或排队晋升，立刻输出完整 JSON 事件并正常退出（exit 0）。若收到 `EXPIRING_SOON` 后希望继续等待真正到期或抢占，附加 `&ignore_status=EXPIRING_SOON` 即可无缝续挂；网络易抖动时也可省略 `&mode=stream` 使用 30 秒长轮询（无事件返回 `204`，有事件返回 `200` + JSON）。
 - **可选（GPU 节点本机脚本）**：如果在 GPU 节点本机跑自动化脚本，也可使用节点已安装的 `gpu-lease-wait --lease-file "/run/gpu-leases/${USER}.json" --lease-id "<lease_id>"`。
 
 ### 6. 推荐：把用卡规范贴进 `AGENTS.md` / `CLAUDE.md`

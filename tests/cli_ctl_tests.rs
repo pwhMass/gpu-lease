@@ -240,6 +240,15 @@ fn renew_release_tick_and_history_show_the_lease_lifecycle() {
     assert_eq!(lease.task_name, "experiment");
     assert_eq!(lease.resource_ids.len(), 1);
 
+    // Simulate a 1h+ lease that now has ~6m remaining so `tick` transitions it to ExpiringSoon
+    let conn = rusqlite::Connection::open(&cli.db).unwrap();
+    conn.execute(
+        "UPDATE leases SET created_at = ?2 WHERE lease_id = ?1",
+        rusqlite::params![id, (lease.created_at - Duration::hours(1)).to_rfc3339()],
+    )
+    .unwrap();
+    drop(conn);
+
     let transitions: Vec<ActionPayload> = cli.json(&["tick"]);
     assert_eq!(transitions.len(), 1);
     assert_eq!(transitions[0].lease_id, id);

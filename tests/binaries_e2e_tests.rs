@@ -287,7 +287,7 @@ fn watcher(path: &Path, id: &str) -> Process {
 #[tokio::test]
 async fn wait_reports_expiring_soon_after_active_snapshot() {
     let server = Server::start().await;
-    let lease = server.request(json!({"hours": 0.1})).await.lease.unwrap();
+    let lease = server.request(json!({"hours": 1.0})).await.lease.unwrap();
     assert_eq!(lease.status, LeaseStatus::Active);
     let path = server.dir.join("state.json");
     write_snapshot(&path, std::slice::from_ref(&lease));
@@ -295,6 +295,16 @@ async fn wait_reports_expiring_soon_after_active_snapshot() {
 
     sleep(Duration::from_millis(150)).await;
     process.assert_running();
+    server
+        .http
+        .post(format!("{}/api/leases/{}/renew", server.url, lease.lease_id))
+        .bearer_auth(NORMAL_TOKEN)
+        .json(&json!({"add_hours": -0.9}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     let sync = server.sync_node().await;
     assert_eq!(sync.active_leases.len(), 1);
     assert_eq!(sync.active_leases[0].lease_id, lease.lease_id);

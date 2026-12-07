@@ -13,6 +13,11 @@ use crate::model::{
 };
 
 const DEFAULT_WARN_SECS: i64 = 15 * 60;
+
+fn effective_warn_secs(created_at: DateTime<Utc>, expires_at: DateTime<Utc>) -> i64 {
+    let total_secs = (expires_at - created_at).num_seconds().max(0);
+    DEFAULT_WARN_SECS.min(total_secs / 3)
+}
 const DEFAULT_NORMAL_GRACE_SECS: i64 = 10 * 60;
 const DEFAULT_SPOT_PREEMPT_GRACE_SECS: i64 = 5;
 pub const NODE_OFFLINE_SECS: i64 = 30;
@@ -1603,7 +1608,8 @@ impl LeaseStore {
         let new_grace = new_expires
             .checked_add_signed(grace_span)
             .ok_or_else(|| anyhow!("adjusted lease grace deadline overflows timestamp range"))?;
-        let next_status = if (new_expires - now).num_seconds() <= DEFAULT_WARN_SECS {
+        let warn_secs = effective_warn_secs(lease.created_at, lease.expires_at);
+        let next_status = if (new_expires - now).num_seconds() <= warn_secs {
             LeaseStatus::ExpiringSoon
         } else {
             LeaseStatus::Active
@@ -2114,11 +2120,12 @@ impl LeaseStore {
                     }
                 }
                 LeaseStatus::Active | LeaseStatus::ExpiringSoon => {
+                    let warn_secs = effective_warn_secs(lease.created_at, lease.expires_at);
                     if now >= lease.grace_ends_at {
                         Some(LeaseStatus::Released)
                     } else if now >= lease.expires_at {
                         Some(LeaseStatus::GracePeriod)
-                    } else if lease.expires_at - now <= Duration::seconds(DEFAULT_WARN_SECS)
+                    } else if lease.expires_at - now <= Duration::seconds(warn_secs)
                         && lease.status == LeaseStatus::Active
                     {
                         Some(LeaseStatus::ExpiringSoon)
@@ -2485,6 +2492,40 @@ mod tests {
             store.get_lease(&lid).unwrap().unwrap().status,
             LeaseStatus::Released
         );
+
+        // Short 15-minute lease should NOT immediately enter ExpiringSoon; warn window is 1/3 (5m)
+        let t1 = t0 + Duration::seconds(5000);
+        store.record_node_heartbeat("node-a", t1).unwrap();
+        let short = store
+            .request_lease(
+                &RequestParams {
+                    platform_user: "lisi".into(),
+                    kind: "gpu".into(),
+                    count: 1,
+                    duration_secs: 900,
+                    priority: Priority::Spot,
+                    task_name: "short-spot".into(),
+                    label_selector: BTreeMap::new(),
+                    preferred_node: None,
+                    resource_ids: None,
+                    share_mode: ShareMode::Exclusive,
+                    vram_gb: None,
+                    idempotency_key: None,
+                    wait_if_busy: false,
+                    queue_ttl_secs: None,
+                },
+                t1,
+            )
+            .unwrap();
+        let short_id = short.lease.unwrap().lease_id;
+        assert!(store.tick(t1 + Duration::seconds(60)).unwrap().is_empty());
+        assert_eq!(
+            store.get_lease(&short_id).unwrap().unwrap().status,
+            LeaseStatus::Active
+        );
+        let warn = store.tick(t1 + Duration::seconds(601)).unwrap();
+        assert_eq!(warn.len(), 1);
+        assert_eq!(warn[0].status, LeaseStatus::ExpiringSoon);
     }
 
     #[test]
