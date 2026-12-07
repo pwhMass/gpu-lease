@@ -9,6 +9,7 @@
 - 文档结构清晰：`README.md`（极简入口）+ `docs/user-guide.md`（MCP 置顶 + 排队策略 + Web 面板）+ `docs/install.md`（简单安装手册）+ `docs/features.md`（详细功能手册），全量脱敏。
 
 ## 最近变更
+- 2026-12-07：新增免本地工具 `watch_url` + 流式阻塞订阅：`resource_request` / `resource_renew` 返回单租约只读 HMAC 签名 `watch_url`（排队自动附带 `was_queued=true`），`GET /api/leases/:id/wait` 支持 `watch_token` 鉴权及 `mode=stream`（25s 空白保活，事件触发输出合法 JSON 并退出，支持单行 `curl -sSN "${watch_url}&mode=stream"`）；同步更新 MCP `instructions`、工具描述与全套文档。
 - 2026-12-07：实现纯远端 MCP 零二进制唤醒体验：`resource_request` 与 `resource_renew`（含排队状态）新增 `recommended_wake_at` / `recommended_wake_after_seconds`，同步精简 MCP `instructions` 与手册为「纯远端 MCP + 宿主定时唤醒」优先；底层保留 `GET /api/leases/:id/wait` 30s 长轮询与 `gpu-lease-wait` 供本机/脚本按需使用。
 - 2026-12-07：新增控制面 30s HTTP 长轮询接口 `GET /api/leases/:id/wait`（基于 `tokio::sync::Notify` 毫秒级唤醒，支持 `EXPIRING_SOON`/`GRACE_PERIOD`/`PREEMPTED`/`RELEASED` 及排队 `QUEUED → ACTIVE` 晋升唤醒）并升级 `gpu-lease-wait` 支持 `--server` / `--token-file` 远程长轮询模式；同步更新 MCP `instructions`、文档与自动化测试。
 - 2026-12-07：统一 `audit` 与 `enforce` 模式的 `/run/gpu-leases/<user>.json` 状态文件落盘，使 `audit` 过渡态节点也可直接使用 `gpu-lease-wait` 后台监听唤醒；同步更新 MCP `instructions`、`LAB-GPU-AGENTS.md` 及全套文档。

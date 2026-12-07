@@ -1,17 +1,22 @@
 use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::Notify;
+use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, Notify};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
@@ -27,6 +32,7 @@ use crate::store::{
 pub struct AppState {
     pub store: Arc<Mutex<LeaseStore>>,
     pub lease_events: Arc<Notify>,
+    watch_secret: Arc<[u8; 32]>,
 }
 
 impl AppState {
@@ -34,11 +40,116 @@ impl AppState {
         Self {
             store: Arc::new(Mutex::new(store)),
             lease_events: Arc::new(Notify::new()),
+            watch_secret: Arc::new(init_watch_secret()),
         }
     }
 
     pub fn notify_lease_change(&self) {
         self.lease_events.notify_waiters();
+    }
+
+    fn sign_watch_token(&self, lease_id: &str, expires_at_unix: i64) -> String {
+        let mac = hmac_sha256_hex16(
+            &self.watch_secret,
+            format!("watch:v1:{lease_id}:{expires_at_unix}").as_bytes(),
+        );
+        format!("{expires_at_unix}.{mac}")
+    }
+
+    fn verify_watch_token(&self, lease_id: &str, token: &str, now_unix: i64) -> bool {
+        let Some((exp_str, mac_hex)) = token.split_once('.') else {
+            return false;
+        };
+        let Ok(exp_unix) = exp_str.parse::<i64>() else {
+            return false;
+        };
+        if exp_unix < now_unix {
+            return false;
+        }
+        let expected = hmac_sha256_hex16(
+            &self.watch_secret,
+            format!("watch:v1:{lease_id}:{exp_unix}").as_bytes(),
+        );
+        constant_time_eq(mac_hex.as_bytes(), expected.as_bytes())
+    }
+}
+
+fn init_watch_secret() -> [u8; 32] {
+    if let Ok(raw) = std::env::var("GPU_LEASE_WATCH_SECRET") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let digest = Sha256::digest(trimmed.as_bytes());
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&digest);
+            return out;
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let mut buf = [0u8; 32];
+        if file.read_exact(&mut buf).is_ok() {
+            return buf;
+        }
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn hmac_sha256_hex16(key: &[u8; 32], msg: &[u8]) -> String {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let full = outer.finalize();
+
+    let mut hex = String::with_capacity(32);
+    for b in &full[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+struct MpscByteStream {
+    rx: mpsc::Receiver<Result<Bytes, Infallible>>,
+}
+
+impl Stream for MpscByteStream {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
     }
 }
 
@@ -268,7 +379,58 @@ async fn api_overview(
     .into_response()
 }
 
+fn extract_request_origin(headers: &HeaderMap) -> Option<String> {
+    let host_raw = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)?;
+    let host = host_raw.split(',').next().unwrap_or("").trim();
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b'/' | b'?' | b'#'))
+    {
+        return None;
+    }
+    let proto_raw = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let proto = match proto_raw.as_deref() {
+        Some("https") => "https",
+        _ => "http",
+    };
+    Some(format!("{proto}://{host}"))
+}
+
+fn build_watch_url(
+    state: &AppState,
+    headers: &HeaderMap,
+    lease: &crate::model::Lease,
+    now: chrono::DateTime<Utc>,
+) -> String {
+    let token_exp = (lease.expires_at.timestamp() + 3600).max(now.timestamp() + 3600);
+    let token = state.sign_watch_token(&lease.lease_id, token_exp);
+    let queued_suffix = if lease.status == LeaseStatus::Queued {
+        "&was_queued=true"
+    } else {
+        ""
+    };
+    let path = format!(
+        "/api/leases/{}/wait?watch_token={}{}",
+        lease.lease_id, token, queued_suffix
+    );
+    match extract_request_origin(headers) {
+        Some(origin) => format!("{origin}{path}"),
+        None => path,
+    }
+}
+
 fn enrich_wake_hint(
+    state: &AppState,
+    headers: &HeaderMap,
     val: &mut Value,
     lease: &crate::model::Lease,
     now: chrono::DateTime<Utc>,
@@ -295,9 +457,11 @@ fn enrich_wake_hint(
         _ => return,
     };
     let after_secs = (wake_at - now).num_seconds().max(0);
+    let watch_url = build_watch_url(state, headers, lease, now);
     if let Some(obj) = val.as_object_mut() {
         obj.insert("recommended_wake_at".into(), json!(wake_at.to_rfc3339()));
         obj.insert("recommended_wake_after_seconds".into(), json!(after_secs));
+        obj.insert("watch_url".into(), json!(watch_url));
     }
 }
 
@@ -563,7 +727,7 @@ async fn api_request_lease(
                 } else {
                     None
                 };
-                enrich_wake_hint(&mut val, lease, now, blocker);
+                enrich_wake_hint(&state, &headers, &mut val, lease, now, blocker);
             }
             Json(val).into_response()
         }
@@ -626,7 +790,7 @@ async fn api_renew_lease(
         Ok(outcome) => {
             state.notify_lease_change();
             let mut val = serde_json::to_value(&outcome).unwrap_or(Value::Null);
-            enrich_wake_hint(&mut val, &outcome.lease, now, None);
+            enrich_wake_hint(&state, &headers, &mut val, &outcome.lease, now, None);
             Json(val).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
@@ -749,11 +913,60 @@ async fn api_release_lease(
 
 #[derive(Deserialize)]
 struct WaitLeaseQuery {
-    /// 单次长轮询超时秒数（默认 30，限制 1..=60）
+    /// 单次长轮询超时秒数（默认 30，限制 1..=60；mode=stream 时忽略）
     timeout: Option<u64>,
     /// 客户端若先前观察到该租约处于 QUEUED，续挂时传 true 以便晋升为 ACTIVE 时立即唤醒
     #[serde(default)]
     was_queued: bool,
+    /// 可选：单租约只读签名令牌（免 Bearer Header，供 curl 等通用工具直接订阅）
+    watch_token: Option<String>,
+    /// 可选：传 "stream" 启用单连接流式阻塞（25s 空白保活，事件发生时输出完整 JSON 并退出）
+    mode: Option<String>,
+}
+
+enum WaitCheck {
+    Ready(ActionPayload),
+    Pending { seen_queued: bool },
+    NotFound,
+    Forbidden,
+    Internal(String),
+}
+
+fn evaluate_wait_step(
+    state: &AppState,
+    lease_id: &str,
+    auth_user: Option<&UserRecord>,
+    mut seen_queued: bool,
+) -> WaitCheck {
+    let store = state.store.lock().expect("lock store");
+    let now = Utc::now();
+    match store.get_lease(lease_id) {
+        Ok(None) => WaitCheck::NotFound,
+        Ok(Some(lease)) => {
+            if let Some(user) = auth_user {
+                if lease.platform_user != user.platform_user && !user.is_admin {
+                    return WaitCheck::Forbidden;
+                }
+            }
+            if lease.status.requires_agent_attention() {
+                let can_renew = store.can_renew_lease(&lease, now).unwrap_or(false);
+                WaitCheck::Ready(ActionPayload::from_lease(&lease, now, can_renew))
+            } else if seen_queued && lease.status == LeaseStatus::Active {
+                let can_renew = store.can_renew_lease(&lease, now).unwrap_or(true);
+                let mut payload = ActionPayload::from_lease(&lease, now, can_renew);
+                payload.next_actions = vec![
+                    "Queued request promoted to ACTIVE; you can start your workload now".into(),
+                ];
+                WaitCheck::Ready(payload)
+            } else {
+                if lease.status == LeaseStatus::Queued {
+                    seen_queued = true;
+                }
+                WaitCheck::Pending { seen_queued }
+            }
+        }
+        Err(e) => WaitCheck::Internal(e.to_string()),
+    }
 }
 
 async fn api_wait_lease(
@@ -762,68 +975,147 @@ async fn api_wait_lease(
     Path(id): Path<String>,
     Query(query): Query<WaitLeaseQuery>,
 ) -> Response {
-    let user = match authenticate(&state, &headers) {
-        Ok(u) => u,
-        Err(r) => return r,
+    let auth_user = if let Some(ref token) = query.watch_token {
+        if !state.verify_watch_token(&id, token, Utc::now().timestamp()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "invalid or expired watch_token"})),
+            )
+                .into_response();
+        }
+        None
+    } else {
+        match authenticate(&state, &headers) {
+            Ok(u) => Some(u),
+            Err(r) => return r,
+        }
     };
+
+    let mut seen_queued = query.was_queued;
+
+    // stream 模式：先同步校验存在性与权限，再进入单连接空白保活流
+    if query.mode.as_deref() == Some("stream") {
+        match evaluate_wait_step(&state, &id, auth_user.as_ref(), seen_queued) {
+            WaitCheck::NotFound => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error": format!("lease '{}' not found", id)})),
+                )
+                    .into_response();
+            }
+            WaitCheck::Forbidden => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "not lease owner"})),
+                )
+                    .into_response();
+            }
+            WaitCheck::Internal(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e})),
+                )
+                    .into_response();
+            }
+            WaitCheck::Ready(payload) => return Json(payload).into_response(),
+            WaitCheck::Pending { seen_queued: sq } => {
+                seen_queued = sq;
+            }
+        }
+
+        let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(8);
+        let state_bg = state.clone();
+        let id_bg = id.clone();
+        tokio::spawn(async move {
+            let keepalive = Duration::from_secs(25);
+            loop {
+                let notified = state_bg.lease_events.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                match evaluate_wait_step(&state_bg, &id_bg, auth_user.as_ref(), seen_queued) {
+                    WaitCheck::Ready(payload) => {
+                        if let Ok(mut bytes) = serde_json::to_vec(&payload) {
+                            bytes.push(b'\n');
+                            let _ = tx.send(Ok(Bytes::from(bytes))).await;
+                        }
+                        break;
+                    }
+                    WaitCheck::Pending { seen_queued: sq } => {
+                        seen_queued = sq;
+                    }
+                    WaitCheck::NotFound => {
+                        let msg = json!({"event": "NOT_FOUND", "lease_id": id_bg});
+                        if let Ok(mut bytes) = serde_json::to_vec(&msg) {
+                            bytes.push(b'\n');
+                            let _ = tx.send(Ok(Bytes::from(bytes))).await;
+                        }
+                        break;
+                    }
+                    WaitCheck::Forbidden | WaitCheck::Internal(_) => break,
+                }
+
+                tokio::select! {
+                    _ = notified.as_mut() => continue,
+                    _ = tx.closed() => break,
+                    _ = tokio::time::sleep(keepalive) => {
+                        if tx.send(Ok(Bytes::from_static(b" "))).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            )
+            .header(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache, no-transform"),
+            )
+            .header("X-Accel-Buffering", HeaderValue::from_static("no"))
+            .body(Body::from_stream(MpscByteStream { rx }))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
     let timeout_secs = query.timeout.unwrap_or(30).clamp(1, 60);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    let mut seen_queued = query.was_queued;
 
     loop {
         let notified = state.lease_events.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        let step = {
-            let store = state.store.lock().expect("lock store");
-            let now = Utc::now();
-            match store.get_lease(&id) {
-                Ok(None) => {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(json!({"error": format!("lease '{}' not found", id)})),
-                    )
-                        .into_response();
-                }
-                Ok(Some(lease)) => {
-                    if lease.platform_user != user.platform_user && !user.is_admin {
-                        return (
-                            StatusCode::FORBIDDEN,
-                            Json(json!({"error": "not lease owner"})),
-                        )
-                            .into_response();
-                    }
-                    if lease.status.requires_agent_attention() {
-                        let can_renew = store.can_renew_lease(&lease, now).unwrap_or(false);
-                        Some(ActionPayload::from_lease(&lease, now, can_renew))
-                    } else if seen_queued && lease.status == LeaseStatus::Active {
-                        let can_renew = store.can_renew_lease(&lease, now).unwrap_or(true);
-                        let mut payload = ActionPayload::from_lease(&lease, now, can_renew);
-                        payload.next_actions = vec![
-                            "Queued request promoted to ACTIVE; you can start your workload now"
-                                .into(),
-                        ];
-                        Some(payload)
-                    } else {
-                        if lease.status == LeaseStatus::Queued {
-                            seen_queued = true;
-                        }
-                        None
-                    }
-                }
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": e.to_string()})),
-                    )
-                        .into_response();
-                }
+        match evaluate_wait_step(&state, &id, auth_user.as_ref(), seen_queued) {
+            WaitCheck::NotFound => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error": format!("lease '{}' not found", id)})),
+                )
+                    .into_response();
             }
-        };
-
-        if let Some(payload) = step {
-            return Json(payload).into_response();
+            WaitCheck::Forbidden => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "not lease owner"})),
+                )
+                    .into_response();
+            }
+            WaitCheck::Internal(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e})),
+                )
+                    .into_response();
+            }
+            WaitCheck::Ready(payload) => return Json(payload).into_response(),
+            WaitCheck::Pending { seen_queued: sq } => {
+                seen_queued = sq;
+            }
         }
 
         let last_status = if seen_queued { "QUEUED" } else { "ACTIVE" };
@@ -925,7 +1217,7 @@ Lab GPU & resource lease scheduler (gpu-lease). Follow this workflow:
 2. Request before use: call `resource_request` before running any GPU job. `share_mode` defaults to `\"exclusive\"` (whole-GPU ownership — just omit `share_mode` for normal use); only pass optional `share_mode=\"shared\"` with `vram_gb` when explicitly co-sharing a GPU for light debugging or small inference. Use `priority=\"normal\"` for regular jobs or `\"spot\"` for preemptible idle jobs. Pass a stable `idempotency_key` when retrying.
 3. Targeting: filter by GPU model with `label_selector` (e.g. `{\"model\": \"RTX PRO 6000\"}`) or pin exact GPUs with `preferred_node` + `resource_ids`.
 4. Wait queue: if matching GPUs are busy, set `wait_if_busy=true` (optional `queue_ttl_hours`, default 6h, max 24h, auto-cleans abandoned queues) to enter the FIFO queue. A queued response returns `granted=false` with `queued=true` (`lease.status=\"QUEUED\"`), so check `queued` or `lease.status` rather than only `granted`. Waiting caps another user's holder renewals to a 2h finishing budget (auto-extending waiters' queue TTL when used) and auto-promotes on release; check status via `resource_overview` or cancel via `resource_release(lease_id)`.
-5. Lifecycle & wake-up (no extra local binary needed): `resource_request` and `resource_renew` return `recommended_wake_at` and `recommended_wake_after_seconds` (10 min before expiry for active leases, or next check point for queued requests). For long leases or queued waits, schedule a one-shot wake-up with your host's timer/scheduler at `recommended_wake_at` instead of polling or installing local tools; on wake-up, check `resource_overview`, then either `resource_renew` (free when nobody is waiting; up to 2h cumulative finishing extension with optional `reason` when another user is queued) or stop your workload and call `resource_release(lease_id)` immediately when done. (On GPU nodes with `/run/gpu-leases/$USER.json`, optional `gpu-lease-wait` is also available for local scripts.)";
+5. Lifecycle & wake-up (no extra local binary needed): `resource_request` and `resource_renew` return `recommended_wake_at`, `recommended_wake_after_seconds`, and a read-only single-lease `watch_url` (signed, no Bearer header required). For long regular leases, prefer scheduling a one-shot wake-up with your host's timer/scheduler at `recommended_wake_at` (zero polling, minimal tokens). When you need immediate event-driven blocking (e.g. waiting for `QUEUED -> ACTIVE` promotion, watching a `spot` lease for preemption, or when no host timer is available), run `curl -sSN \"${watch_url}&mode=stream\"` (blocks with whitespace keepalive until the next lease event, outputs JSON and exits 0; on flaky networks omit `&mode=stream` for 30s long-polling returning 204/200). On wake-up, check `resource_overview`, then either `resource_renew` (free when nobody is waiting; up to 2h cumulative finishing extension with optional `reason` when another user is queued) or stop your workload and call `resource_release(lease_id)` immediately when done. (On GPU nodes with `/run/gpu-leases/$USER.json`, optional `gpu-lease-wait` is also available for local scripts.)";
 
 async fn mcp_handler(
     State(state): State<AppState>,
@@ -1031,7 +1323,7 @@ async fn mcp_handler(
                 },
                 {
                     "name": "resource_request",
-                    "description": "Request a resource lease (supports exclusive or shared VRAM-budgeted mode, label_selector GPU model filtering, exact preferred_node + resource_ids targeting, topology-aware auto allocation, and optional FIFO wait queue via wait_if_busy).",
+                    "description": "Request a resource lease (supports exclusive or shared VRAM-budgeted mode, label_selector GPU model filtering, exact preferred_node + resource_ids targeting, topology-aware auto allocation, and optional FIFO wait queue via wait_if_busy). Returns `recommended_wake_at` for host timers and a signed read-only `watch_url` for zero-binary `curl -sSN \"${watch_url}&mode=stream\"` event blocking.",
                     "annotations": {
                         "readOnlyHint": false,
                         "destructiveHint": false,
@@ -1078,7 +1370,7 @@ async fn mcp_handler(
                 },
                 {
                     "name": "resource_renew",
-                    "description": "Renew an existing active or expiring lease. Free when no other user is waiting; when another user is queued, allows up to 2h cumulative finishing extension (auto-extending waiters' queue TTL) with optional `reason`.",
+                    "description": "Renew an existing active or expiring lease. Free when no other user is waiting; when another user is queued, allows up to 2h cumulative finishing extension (auto-extending waiters' queue TTL) with optional `reason`. Returns refreshed `recommended_wake_at` and `watch_url`.",
                     "annotations": {
                         "readOnlyHint": false,
                         "destructiveHint": false,
@@ -1112,7 +1404,7 @@ async fn mcp_handler(
                 }
             ]
         })),
-        "tools/call" => handle_mcp_tool_call(&state, &user, &params),
+        "tools/call" => handle_mcp_tool_call(&state, &headers, &user, &params),
         other => Err(json!({"code": -32601, "message": format!("method not found: {other}")})),
     };
 
@@ -1164,6 +1456,7 @@ fn check_mcp_lease_owner(store: &LeaseStore, user: &UserRecord, id: &str) -> Res
 
 fn handle_mcp_tool_call(
     state: &AppState,
+    headers: &HeaderMap,
     user: &UserRecord,
     params: &Value,
 ) -> Result<Value, Value> {
@@ -1259,7 +1552,7 @@ fn handle_mcp_tool_call(
                         } else {
                             None
                         };
-                        enrich_wake_hint(&mut val, lease, now, blocker);
+                        enrich_wake_hint(&state, &headers, &mut val, lease, now, blocker);
                     }
                     val
                 }
@@ -1300,7 +1593,7 @@ fn handle_mcp_tool_call(
                 Ok(outcome) => {
                     state.notify_lease_change();
                     let mut val = serde_json::to_value(&outcome).unwrap_or(Value::Null);
-                    enrich_wake_hint(&mut val, &outcome.lease, now, None);
+                    enrich_wake_hint(&state, &headers, &mut val, &outcome.lease, now, None);
                     val
                 }
                 Err(e) => json!({"renewed": false, "error": e.to_string()}),
@@ -1646,5 +1939,233 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("promoted"));
+    }
+
+    #[tokio::test]
+    async fn test_watch_url_token_auth_and_stream_mode() {
+        let store = LeaseStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        store
+            .upsert_user("alice", "sk-alice", false, 4, None, now)
+            .unwrap();
+        store
+            .upsert_user("bob", "sk-bob", false, 4, None, now)
+            .unwrap();
+        store
+            .upsert_resource(&Resource {
+                node: "node-1".into(),
+                kind: "gpu".into(),
+                resource_id: "0".into(),
+                labels: BTreeMap::from([("model".into(), "RTX 5060 Ti".into())]),
+                topo_group: "pcie-0".into(),
+            })
+            .unwrap();
+
+        let state = AppState::new(store);
+        let app = build_router(state.clone());
+
+        // 1. Alice requests GPU with Host + X-Forwarded-Proto headers -> watch_url uses https origin
+        let req_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/leases/request")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer sk-alice")
+                    .header("host", "lease.example.test")
+                    .header("x-forwarded-proto", "https")
+                    .body(Body::from(
+                        json!({"kind":"gpu","count":1,"hours":2.0}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(req_a.status(), StatusCode::OK);
+        let a_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(req_a.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let lease_a = a_json["lease"]["lease_id"].as_str().unwrap().to_string();
+        let watch_url_a = a_json["watch_url"].as_str().unwrap().to_string();
+        assert!(
+            watch_url_a.starts_with(&format!(
+                "https://lease.example.test/api/leases/{lease_a}/wait?watch_token="
+            )),
+            "unexpected watch_url_a: {watch_url_a}"
+        );
+        assert!(!watch_url_a.contains("was_queued=true"));
+
+        // 2. Bob queues behind Alice -> watch_url includes &was_queued=true
+        let req_b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/leases/request")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer sk-bob")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::from(
+                        json!({"kind":"gpu","count":1,"hours":1.0,"wait_if_busy":true}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let b_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(req_b.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let lease_b = b_json["lease"]["lease_id"].as_str().unwrap().to_string();
+        let watch_url_b = b_json["watch_url"].as_str().unwrap().to_string();
+        assert!(
+            watch_url_b.starts_with(&format!(
+                "http://127.0.0.1:8787/api/leases/{lease_b}/wait?watch_token="
+            )),
+            "unexpected watch_url_b: {watch_url_b}"
+        );
+        assert!(watch_url_b.ends_with("&was_queued=true"));
+
+        let path_a = watch_url_a.strip_prefix("https://lease.example.test").unwrap();
+        let path_b = watch_url_b.strip_prefix("http://127.0.0.1:8787").unwrap();
+        let token_a = path_a.split("watch_token=").nth(1).unwrap();
+
+        // 3. Tampered or cross-lease watch_token is rejected with 401 without Bearer header
+        let bad_tok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/leases/{lease_a}/wait?watch_token=9999999999.deadbeef&mode=stream"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_tok.status(), StatusCode::UNAUTHORIZED);
+
+        let cross_lease = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/leases/{lease_b}/wait?watch_token={token_a}&mode=stream"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_lease.status(), StatusCode::UNAUTHORIZED);
+
+        // Expired token check
+        let expired_tok = state.sign_watch_token(&lease_a, now.timestamp() - 10);
+        assert!(!state.verify_watch_token(&lease_a, &expired_tok, now.timestamp()));
+
+        // 4. Long-poll with watch_token (no Bearer header) -> 204 No Content
+        let lp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("{path_a}&timeout=1"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lp.status(), StatusCode::NO_CONTENT);
+
+        // 5. Stream mode with watch_token (no Bearer header) blocks until Alice releases, then outputs valid JSON & closes
+        let app_stream = app.clone();
+        let stream_uri = format!("{path_b}&mode=stream");
+        let stream_task = tokio::spawn(async move {
+            let resp = app_stream
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(stream_uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let rel = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/leases/{lease_a}/release"))
+                    .header("authorization", "Bearer sk-alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rel.status(), StatusCode::OK);
+
+        let stream_bytes = tokio::time::timeout(Duration::from_secs(3), stream_task)
+            .await
+            .expect("stream should resolve immediately on promotion")
+            .unwrap();
+        let stream_json: Value = serde_json::from_slice(&stream_bytes).unwrap();
+        assert_eq!(stream_json["event"], "ACTIVE");
+        assert_eq!(stream_json["lease_id"], lease_b);
+        assert!(stream_json["next_actions"][0]
+            .as_str()
+            .unwrap()
+            .contains("promoted"));
+
+        // 6. MCP resource_renew also returns refreshed watch_url
+        let mcp_renew = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer sk-bob")
+                    .header("host", "10.0.0.2:8787")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 42,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "resource_renew",
+                                "arguments": { "lease_id": lease_b, "add_hours": 1.0 }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_renew.status(), StatusCode::OK);
+        let renew_rpc: Value = serde_json::from_slice(
+            &axum::body::to_bytes(mcp_renew.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let renew_text = renew_rpc["result"]["content"][0]["text"].as_str().unwrap();
+        let renew_payload: Value = serde_json::from_str(renew_text).unwrap();
+        let renewed_watch = renew_payload["watch_url"].as_str().unwrap();
+        assert!(renewed_watch.starts_with(&format!(
+            "http://10.0.0.2:8787/api/leases/{lease_b}/wait?watch_token="
+        )));
     }
 }

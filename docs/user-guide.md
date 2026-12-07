@@ -72,12 +72,16 @@ claude mcp add --transport http gpu-lease http://<控制面地址>:8787/mcp \
 | `resource_release` | 释放已持有的租约，或取消排队中的请求（释放后自动晋升下一位排队者） | `lease_id` |
 | `resource_history` | 查询历史租约记录（含活跃、排队、已释放），按时间倒序返回 | `user`、`node`、`kind`、`limit` |
 
-### 5. 到期提醒与定时唤醒（纯远端 MCP，零本地安装）
+### 5. 到期提醒、定时唤醒与零安装阻塞订阅（纯远端 MCP）
 
-不需要在自己电脑上安装任何额外二进制工具：
-- **`resource_request` 与 `resource_renew` 响应自带唤醒时间**：返回 JSON 中会直接给出 `recommended_wake_at`（活跃租约为到期前 10 分钟；排队请求为下次复查时间点）与 `recommended_wake_after_seconds`。
-- **推荐用法**：拿到租约或进入排队后，直接让 Agent 用其自带的定时唤醒能力（如 T3 Code 的 `schedule_task`、Antigravity `schedule` 等）按 `recommended_wake_at` 定一个一次性闹钟，**零轮询、零 Token 浪费、零断连风险**；到点唤醒后再调用 `resource_overview` 决定续租（`resource_renew`）或停服释放（`resource_release`）。
-- **可选（GPU 节点本机脚本）**：如果在 GPU 节点本机跑自动化脚本，也可使用节点已安装的 `gpu-lease-wait --lease-file "/run/gpu-leases/${USER}.json" --lease-id "<lease_id>"` 阻塞监听。
+不需要在自己电脑上安装任何额外二进制工具，`resource_request` 与 `resource_renew` 响应自带两套开箱即用的唤醒信息：
+- **定时唤醒（长租约首选）**：返回中的 `recommended_wake_at`（活跃租约为到期前 10 分钟；排队请求为下次复查点）与 `recommended_wake_after_seconds`，直接交给 Agent 宿主的定时唤醒工具（如 `schedule_task`、`schedule`）定一次性闹钟，**零轮询、零 Token 浪费、零断连风险**。
+- **单行 `curl` 事件阻塞订阅（实时等待首选）**：返回中同时附带一个单租约只读签名地址 `watch_url`（无需额外 `Authorization` 头，不可用于续租/释放/查其他租约）。在等待排队晋升（`QUEUED → ACTIVE`）、监听 `spot` 防抢占或无宿主定时器时，直接用每台机器自带的 `curl` 一行阻塞等待：
+  ```bash
+  curl -sSN "${watch_url}&mode=stream"
+  ```
+  控制面每 25 秒发送 1 字节空白保活，一旦触发到期提醒、抢占、释放或排队晋升，立刻输出完整 JSON 事件并正常退出（exit 0）。若网络环境易抖动，也可省略 `&mode=stream` 使用 30 秒长轮询（无事件返回 `204`，有事件返回 `200` + JSON）。
+- **可选（GPU 节点本机脚本）**：如果在 GPU 节点本机跑自动化脚本，也可使用节点已安装的 `gpu-lease-wait --lease-file "/run/gpu-leases/${USER}.json" --lease-id "<lease_id>"`。
 
 ### 6. 推荐：把用卡规范贴进 `AGENTS.md` / `CLAUDE.md`
 
@@ -87,7 +91,7 @@ claude mcp add --transport http gpu-lease http://<控制面地址>:8787/mcp \
 ## 实验室 GPU 使用规范（gpu-lease MCP）
 1. 先看全局再申请：跑任何 GPU 任务前，先调用 `resource_overview(kind="gpu")` 查看各节点显卡型号、显存占用与 `UNREGISTERED_BUSY` 告警，避免撞上未登记进程。
 2. 先申请再用卡：调用 `resource_request` 登记租约（默认 `share_mode="exclusive"` 整卡独占，直接省略即可；仅在明确需要多人拼卡时可选 `share_mode="shared"` 并填 `vram_gb`；全忙时可设 `wait_if_busy=true` 排队）。
-3. 定时唤醒（无需本地工具）：拿到长租约或进入排队后，按返回中的 `recommended_wake_at` / `recommended_wake_after_seconds` 使用宿主自带定时唤醒（如 `schedule_task` / `schedule`）定一次闹钟，到点再查 `resource_overview` 决定续租或收尾释放（节点本机脚本也可按需使用 `gpu-lease-wait`）。
+3. 唤醒与订阅（无需本地工具）：拿到长租约后，优先按返回中的 `recommended_wake_at` 用宿主定时器（如 `schedule_task` / `schedule`）定一次闹钟；若需实时等待排队晋升或 `spot` 抢占事件，直接用返回中的 `watch_url` 执行 `curl -sSN "${watch_url}&mode=stream"` 阻塞监听，唤醒后再查 `resource_overview` 决定续租或释放。
 4. 跑完即释放：实验结束、失败退出或放弃排队时，第一时间调用 `resource_release(lease_id)`；超时前可调 `resource_renew` 续租（有人排队时最多累计收尾加时 2 小时，可填 `reason`；超限请保存 checkpoint 释放，或由人类去 Web 面板填理由协调）。
 ```
 

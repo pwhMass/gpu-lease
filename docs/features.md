@@ -68,7 +68,7 @@
 |---|---|
 | `GET /api/overview?kind=gpu` | 获取节点、GPU 遥测、活跃租约、排队队列与疑似空转 ID |
 | `POST /api/leases/request` | 申请租约 / 开启 `wait_if_busy` 排队 |
-| `GET /api/leases/:id/wait?timeout=30` | 30s HTTP 长轮询等待租约事件（`EXPIRING_SOON`/`GRACE_PERIOD`/`PREEMPTED`/`RELEASED` 或排队晋升 `ACTIVE`） |
+| `GET /api/leases/:id/wait` | 租约事件等待接口：支持 `Authorization: Bearer` 或单租约只读签名 `watch_token`；默认 30s HTTP 长轮询（`204`/`200`），传 `mode=stream` 启用单连接 25s 空白保活流式阻塞（事件触发后输出完整 JSON 并退出），覆盖 `EXPIRING_SOON`/`GRACE_PERIOD`/`PREEMPTED`/`RELEASED` 及排队晋升 `ACTIVE` |
 | `POST /api/leases/:id/renew` | 续租或缩短（`add_hours` 正数延长、负数缩短；支持 `reason` 与 `confirm_override`） |
 | `POST /api/leases/:id/release` | 释放租约或取消排队 |
 | `GET /api/leases/history` | 查询历史租约（支持 `user`、`node`、`kind`、`limit`） |
