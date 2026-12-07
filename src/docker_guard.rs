@@ -62,22 +62,62 @@ pub enum GuardDecision {
     Deny { status_code: u16, message: String },
 }
 
+/// 规范化 Docker API 路径：去掉查询串、折叠多余斜杠，并剥离可选的 `vX.Y` API 版本前缀
+fn split_docker_api_path(target: &str) -> Vec<&str> {
+    let raw_path = target.split('?').next().unwrap_or("");
+    let segs: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
+    match segs.as_slice() {
+        [ver, rest @ ..]
+            if ver.starts_with('v')
+                && ver.len() > 1
+                && ver[1..].chars().all(|c| c.is_ascii_digit() || c == '.') =>
+        {
+            rest.to_vec()
+        }
+        _ => segs,
+    }
+}
+
 /// 规范化请求路径后判断是否为 Docker Engine 创建容器接口：`POST /(vX.Y/)?containers/create(?...)`
 pub fn is_container_create_request(method: &str, target: &str) -> bool {
     if !method.eq_ignore_ascii_case("POST") {
         return false;
     }
-    let raw_path = target.split('?').next().unwrap_or("");
-    // 折叠多余斜杠，防止 `//containers/create` 或 `/v1.45//containers/create/` 绕过路由匹配
-    let segs: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
-    match segs.as_slice() {
-        ["containers", "create"] => true,
-        [ver, "containers", "create"] => {
-            ver.starts_with('v')
-                && ver.len() > 1
-                && ver[1..].chars().all(|c| c.is_ascii_digit() || c == '.')
-        }
-        _ => false,
+    matches!(
+        split_docker_api_path(target).as_slice(),
+        ["containers", "create"]
+    )
+}
+
+/// 判断是否为 Docker Engine 容器 exec 创建接口：`POST /(vX.Y/)?containers/{id}/exec(?...)`
+pub fn is_container_exec_create_request(method: &str, target: &str) -> bool {
+    if !method.eq_ignore_ascii_case("POST") {
+        return false;
+    }
+    matches!(
+        split_docker_api_path(target).as_slice(),
+        ["containers", id, "exec"] if !id.is_empty()
+    )
+}
+
+/// 判断是否为允许 HTTP `Upgrade` / hijack 双向透传的 Docker 交互端点：
+/// - `POST /(vX.Y/)?containers/{id}/attach`
+/// - `GET  /(vX.Y/)?containers/{id}/attach/ws`
+/// - `POST /(vX.Y/)?exec/{id}/start`
+pub fn is_docker_hijack_request(method: &str, target: &str) -> bool {
+    let segs = split_docker_api_path(target);
+    if method.eq_ignore_ascii_case("POST") {
+        matches!(
+            segs.as_slice(),
+            ["containers", id, "attach"] | ["exec", id, "start"] if !id.is_empty()
+        )
+    } else if method.eq_ignore_ascii_case("GET") {
+        matches!(
+            segs.as_slice(),
+            ["containers", id, "attach", "ws"] if !id.is_empty()
+        )
+    } else {
+        false
     }
 }
 
@@ -146,17 +186,59 @@ fn is_gpu_device_request(req: &Map<String, Value>) -> Result<bool, String> {
     Ok(false)
 }
 
+/// 词法规范化 POSIX 路径：折叠重复 `/` 并消解 `.` / `..`，防止 `/dev//nvidia0`、`/dev/./nvidia0`、`/var/run/../run/docker.sock` 等绕过
+fn normalize_unix_path(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let is_abs = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = parts.last() {
+                    if last != ".." {
+                        parts.pop();
+                        continue;
+                    }
+                }
+                if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if is_abs {
+        format!("/{}", parts.join("/"))
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
 fn is_nvidia_or_gpu_device_path(path: &str) -> bool {
-    path.starts_with("/dev/nvidia") || path == "/dev/dri" || path.starts_with("/dev/dri/")
+    let norm = normalize_unix_path(path);
+    norm.starts_with("/dev/nvidia") || norm == "/dev/dri" || norm.starts_with("/dev/dri/")
 }
 
 fn parse_nvidia_gpu_index_from_path(path: &str) -> Option<String> {
-    let suffix = path.strip_prefix("/dev/nvidia")?;
+    let norm = normalize_unix_path(path);
+    let suffix = norm.strip_prefix("/dev/nvidia")?;
     if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
         Some(suffix.to_string())
     } else {
         None
     }
+}
+
+fn is_dangerous_bind_source(src: &str) -> bool {
+    let norm = normalize_unix_path(src);
+    matches!(norm.as_str(), "/" | "/var" | "/var/run" | "/run" | "/dev")
+        || norm.ends_with("docker.sock")
+        || is_nvidia_or_gpu_device_path(&norm)
 }
 
 fn is_nvidia_cgroup_rule(rule: &str) -> bool {
@@ -178,7 +260,7 @@ fn binds_docker_socket(host_cfg: &Map<String, Value>) -> Result<bool, String> {
     if let Some(binds) = get_ci(host_cfg, "Binds")?.and_then(Value::as_array) {
         for b in binds.iter().filter_map(Value::as_str) {
             let src = b.split(':').next().unwrap_or("");
-            if src.ends_with("docker.sock") || src == "/dev" || src == "/dev/" {
+            if is_dangerous_bind_source(src) {
                 return Ok(true);
             }
         }
@@ -186,7 +268,7 @@ fn binds_docker_socket(host_cfg: &Map<String, Value>) -> Result<bool, String> {
     if let Some(mounts) = get_ci(host_cfg, "Mounts")?.and_then(Value::as_array) {
         for m in mounts.iter().filter_map(Value::as_object) {
             if let Some(src) = get_ci(m, "Source")?.and_then(Value::as_str) {
-                if src.ends_with("docker.sock") || src == "/dev" || src == "/dev/" {
+                if is_dangerous_bind_source(src) {
                     return Ok(true);
                 }
             }
@@ -273,6 +355,10 @@ pub fn inspect_create_container_request(
             };
         }
     };
+
+    if root.get(&host_cfg_key).is_some_and(Value::is_null) {
+        return GuardDecision::PassThrough;
+    }
 
     let inspect_result = (|| -> Result<(bool, bool, bool, bool, bool, bool), String> {
         let Some(host_cfg) = root.get(&host_cfg_key).and_then(Value::as_object) else {
@@ -412,6 +498,8 @@ pub fn inspect_create_container_request(
         // 1. 校验并规范化 HostConfig.DeviceRequests（大小写无关）
         if let Ok(Some(dr_key)) = find_key_ci(host_cfg, "DeviceRequests").map(|o| o.map(str::to_string)) {
             if let Some(reqs) = host_cfg.get_mut(&dr_key).and_then(Value::as_array_mut) {
+                let mut union_gpus: Vec<String> = Vec::new();
+                let mut saw_gpu_device_request = false;
                 for req_val in reqs.iter_mut() {
                     let Some(req) = req_val.as_object_mut() else {
                         continue;
@@ -419,6 +507,7 @@ pub fn inspect_create_container_request(
                     if !is_gpu_device_request(req).unwrap_or(false) {
                         continue;
                     }
+                    saw_gpu_device_request = true;
                     let requested_ids: Vec<String> = get_ci(req, "DeviceIDs")
                         .ok()
                         .flatten()
@@ -481,7 +570,11 @@ pub fn inspect_create_container_request(
                         }
                     };
 
-                    effective_gpus = selected.clone();
+                    for gid in &selected {
+                        if !union_gpus.contains(gid) {
+                            union_gpus.push(gid.clone());
+                        }
+                    }
                     remove_all_ci(req, "Count");
                     remove_all_ci(req, "DeviceIDs");
                     req.insert("Count".into(), Value::from(0));
@@ -489,6 +582,9 @@ pub fn inspect_create_container_request(
                         "DeviceIDs".into(),
                         Value::Array(selected.into_iter().map(Value::String).collect()),
                     );
+                }
+                if saw_gpu_device_request {
+                    effective_gpus = union_gpus;
                 }
             }
         }
@@ -499,7 +595,8 @@ pub fn inspect_create_container_request(
                 for dev in devs.iter().filter_map(Value::as_object) {
                     for key in ["PathOnHost", "PathInContainer"] {
                         if let Ok(Some(Value::String(p))) = get_ci(dev, key) {
-                            if let Some(gpu_idx) = parse_nvidia_gpu_index_from_path(p) {
+                            let norm = normalize_unix_path(p);
+                            if let Some(gpu_idx) = parse_nvidia_gpu_index_from_path(&norm) {
                                 if !allowed_set.contains(gpu_idx.as_str()) {
                                     return GuardDecision::Deny {
                                         status_code: 403,
@@ -509,7 +606,10 @@ pub fn inspect_create_container_request(
                                         ),
                                     };
                                 }
-                            } else if p.starts_with("/dev/nvidia-caps") || p.starts_with("/dev/dri") {
+                            } else if norm.starts_with("/dev/nvidia-caps")
+                                || norm == "/dev/dri"
+                                || norm.starts_with("/dev/dri/")
+                            {
                                 return GuardDecision::Deny {
                                     status_code: 403,
                                     message: format!(
@@ -571,6 +671,77 @@ pub fn inspect_create_container_request(
             status_code: 500,
             message: format!("gpu-lease: failed to serialize rewritten container config: {e}"),
         },
+    }
+}
+
+/// 校验 `POST /containers/{id}/exec` 请求体：在 `Enforce` 模式下禁止非豁免用户以 `Privileged: true` 逃逸。
+pub fn inspect_exec_create_request(
+    body: &[u8],
+    caller_user: &str,
+    caller_uid: u32,
+    exempt_uids: &BTreeSet<u32>,
+    mode: ReconcileMode,
+) -> GuardDecision {
+    if caller_uid == 0 || exempt_uids.contains(&caller_uid) {
+        return GuardDecision::PassThrough;
+    }
+
+    let root_val = match serde_json::from_slice::<Value>(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return if mode == ReconcileMode::Enforce {
+                GuardDecision::Deny {
+                    status_code: 400,
+                    message: format!("gpu-lease: invalid exec create JSON: {e}"),
+                }
+            } else {
+                GuardDecision::PassThrough
+            };
+        }
+    };
+    let Some(root) = root_val.as_object() else {
+        return if mode == ReconcileMode::Enforce {
+            GuardDecision::Deny {
+                status_code: 400,
+                message: "gpu-lease: exec create payload must be a JSON object".into(),
+            }
+        } else {
+            GuardDecision::PassThrough
+        };
+    };
+
+    let is_privileged = match get_ci(root, "Privileged") {
+        Ok(val) => val.and_then(Value::as_bool).unwrap_or(false),
+        Err(msg) => {
+            return if mode == ReconcileMode::Enforce {
+                GuardDecision::Deny {
+                    status_code: 400,
+                    message: format!("gpu-lease: {msg}"),
+                }
+            } else {
+                GuardDecision::PassThrough
+            };
+        }
+    };
+
+    if !is_privileged {
+        return GuardDecision::PassThrough;
+    }
+
+    if mode == ReconcileMode::Audit {
+        info!(
+            user = %caller_user,
+            uid = caller_uid,
+            "docker-guard [audit]: observed privileged container exec create (pass-through)"
+        );
+        return GuardDecision::PassThrough;
+    }
+
+    GuardDecision::Deny {
+        status_code: 403,
+        message: format!(
+            "gpu-lease: --privileged exec is not allowed for non-root user '{caller_user}' on GPU-guarded node"
+        ),
     }
 }
 
@@ -804,6 +975,7 @@ async fn handle_proxy_client(
     let method = req_parts.next().unwrap_or("");
     let target = req_parts.next().unwrap_or("");
 
+    let allow_upgrade = is_docker_hijack_request(method, target);
     let mut content_length: Option<usize> = None;
     let mut duplicate_cl = false;
     let mut is_chunked = false;
@@ -821,8 +993,11 @@ async fn handle_proxy_client(
         } else if lower.starts_with("upgrade:")
             || (lower.starts_with("connection:") && lower.contains("upgrade"))
         {
-            is_upgrade = true;
-            kept_headers.push(line.to_string());
+            // 仅对真实 Docker hijack 端点放行 Upgrade；非 hijack 端点（如 GET /_ping）剥离 Upgrade/Connection 并强制 Connection: close，防止借 keep-alive 走私后续请求
+            if allow_upgrade {
+                is_upgrade = true;
+                kept_headers.push(line.to_string());
+            }
         } else if !lower.starts_with("connection:") {
             kept_headers.push(line.to_string());
         }
@@ -836,41 +1011,10 @@ async fn handle_proxy_client(
 
     // 1. containers/create 请求：完整读入 JSON 并执行门禁校验与改写
     if is_container_create_request(method, target) {
-        let mut raw_body = leftover.to_vec();
-        let body_bytes = if let Some(len) = content_length {
-            if len > MAX_CREATE_BODY_BYTES {
-                write_docker_error(&mut client, 413, "gpu-lease: container create payload too large")
-                    .await?;
-                return Ok(());
-            }
-            while raw_body.len() < len {
-                let n = client.read(&mut tmp).await?;
-                if n == 0 {
-                    break;
-                }
-                raw_body.extend_from_slice(&tmp[..n]);
-            }
-            raw_body.truncate(len);
-            raw_body
-        } else if is_chunked {
-            loop {
-                if let Some(decoded) = decode_chunked(&raw_body) {
-                    break decoded;
-                }
-                if raw_body.len() > MAX_CREATE_BODY_BYTES {
-                    write_docker_error(&mut client, 413, "gpu-lease: container create payload too large")
-                        .await?;
-                    return Ok(());
-                }
-                let n = client.read(&mut tmp).await?;
-                if n == 0 {
-                    write_docker_error(&mut client, 400, "gpu-lease: truncated chunked body").await?;
-                    return Ok(());
-                }
-                raw_body.extend_from_slice(&tmp[..n]);
-            }
-        } else {
-            raw_body
+        let Some(body_bytes) =
+            read_request_body(&mut client, leftover, content_length, is_chunked).await?
+        else {
+            return Ok(());
         };
 
         let now = Utc::now();
@@ -934,11 +1078,137 @@ async fn handle_proxy_client(
         return Ok(());
     }
 
-    // 2. Upgrade 交互流（attach/exec/hijack）：原样双向透传
-    if is_upgrade {
+    // 1b. containers/{id}/exec 请求：在 Enforce 模式下拦截 Privileged: true，防止普通容器通过 docker exec --privileged 逃逸
+    if is_container_exec_create_request(method, target) {
+        let Some(body_bytes) =
+            read_request_body(&mut client, leftover, content_length, is_chunked).await?
+        else {
+            return Ok(());
+        };
+
+        let exempt_uids = {
+            let guard = state.read().unwrap_or_else(|e| e.into_inner());
+            guard.exempt_uids.clone()
+        };
+
+        if let GuardDecision::Deny {
+            status_code,
+            message,
+        } = inspect_exec_create_request(&body_bytes, &caller_user, caller_uid, &exempt_uids, mode)
+        {
+            warn!(
+                user = %caller_user,
+                uid = caller_uid,
+                reason = %message,
+                "docker-guard: denied container exec create"
+            );
+            write_docker_error(&mut client, status_code, &message).await?;
+            return Ok(());
+        }
+
+        let mut forward_req = format!("{req_line}\r\n");
+        for h in kept_headers {
+            forward_req.push_str(&h);
+            forward_req.push_str("\r\n");
+        }
+        forward_req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+        forward_req.push_str("Connection: close\r\n\r\n");
+
         let mut upstream = UnixStream::connect(upstream_socket).await?;
-        upstream.write_all(&buf).await?;
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        upstream.write_all(forward_req.as_bytes()).await?;
+        upstream.write_all(&body_bytes).await?;
+        let _ = tokio::io::copy(&mut upstream, &mut client).await;
+        let _ = client.shutdown().await;
+        return Ok(());
+    }
+
+    // 2. Upgrade 交互流（仅限 attach / attach/ws / exec/{id}/start）：
+    //    仅转发首条请求（不含后续 pipelined 字节），待上游明确返回 101 Switching Protocols 后才进入双向透传；
+    //    若上游返回 404/400/200 等非 101 响应，则丢弃后续 pipelined 字节并单向回传后关闭连接，防止借 hijack 路径走私后续请求。
+    if is_upgrade {
+        if is_chunked {
+            write_docker_error(&mut client, 400, "gpu-lease: chunked upgrade not supported")
+                .await?;
+            return Ok(());
+        }
+
+        let mut forward_req = format!("{req_line}\r\n");
+        for h in kept_headers {
+            forward_req.push_str(&h);
+            forward_req.push_str("\r\n");
+        }
+        if let Some(len) = content_length {
+            if len > MAX_CREATE_BODY_BYTES {
+                write_docker_error(&mut client, 413, "gpu-lease: request payload too large").await?;
+                return Ok(());
+            }
+            forward_req.push_str(&format!("Content-Length: {len}\r\n"));
+        }
+        forward_req.push_str("\r\n");
+
+        let mut upstream = UnixStream::connect(upstream_socket).await?;
+        upstream.write_all(forward_req.as_bytes()).await?;
+
+        let trailing: &[u8] = if let Some(len) = content_length {
+            let from_leftover = leftover.len().min(len);
+            if from_leftover > 0 {
+                upstream.write_all(&leftover[..from_leftover]).await?;
+            }
+            let mut remaining = len - from_leftover;
+            while remaining > 0 {
+                let chunk_limit = remaining.min(tmp.len());
+                let n = client.read(&mut tmp[..chunk_limit]).await?;
+                if n == 0 {
+                    break;
+                }
+                upstream.write_all(&tmp[..n]).await?;
+                remaining -= n;
+            }
+            &leftover[from_leftover..]
+        } else {
+            leftover
+        };
+
+        let mut resp_buf = Vec::with_capacity(1024);
+        let resp_header_end = loop {
+            if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break Some(pos);
+            }
+            if resp_buf.len() >= MAX_HEADER_BYTES {
+                break None;
+            }
+            let n = upstream.read(&mut tmp).await?;
+            if n == 0 {
+                break None;
+            }
+            resp_buf.extend_from_slice(&tmp[..n]);
+        };
+
+        if !resp_buf.is_empty() {
+            client.write_all(&resp_buf).await?;
+        }
+
+        let is_101 = resp_header_end
+            .map(|end| {
+                let status_line = String::from_utf8_lossy(&resp_buf[..end]);
+                status_line
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    == Some("101")
+            })
+            .unwrap_or(false);
+
+        if is_101 {
+            if !trailing.is_empty() {
+                upstream.write_all(trailing).await?;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        } else {
+            let _ = upstream.shutdown().await;
+            let _ = tokio::io::copy(&mut upstream, &mut client).await;
+            let _ = client.shutdown().await;
+        }
         return Ok(());
     }
 
@@ -986,6 +1256,49 @@ async fn handle_proxy_client(
         let _ = client.shutdown().await;
     }
     Ok(())
+}
+
+async fn read_request_body(
+    client: &mut UnixStream,
+    leftover: &[u8],
+    content_length: Option<usize>,
+    is_chunked: bool,
+) -> Result<Option<Vec<u8>>> {
+    let mut raw_body = leftover.to_vec();
+    let mut tmp = [0u8; 4096];
+    if let Some(len) = content_length {
+        if len > MAX_CREATE_BODY_BYTES {
+            write_docker_error(client, 413, "gpu-lease: request payload too large").await?;
+            return Ok(None);
+        }
+        while raw_body.len() < len {
+            let n = client.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            raw_body.extend_from_slice(&tmp[..n]);
+        }
+        raw_body.truncate(len);
+        Ok(Some(raw_body))
+    } else if is_chunked {
+        loop {
+            if let Some(decoded) = decode_chunked(&raw_body) {
+                return Ok(Some(decoded));
+            }
+            if raw_body.len() > MAX_CREATE_BODY_BYTES {
+                write_docker_error(client, 413, "gpu-lease: request payload too large").await?;
+                return Ok(None);
+            }
+            let n = client.read(&mut tmp).await?;
+            if n == 0 {
+                write_docker_error(client, 400, "gpu-lease: truncated chunked body").await?;
+                return Ok(None);
+            }
+            raw_body.extend_from_slice(&tmp[..n]);
+        }
+    } else {
+        Ok(Some(raw_body))
+    }
 }
 
 async fn write_docker_error(client: &mut UnixStream, status_code: u16, message: &str) -> Result<()> {
@@ -1218,5 +1531,345 @@ mod tests {
         snap.allowed_gpus_by_uid.insert(1001, map);
         let active = snap.active_gpus_for_uid(1001, now);
         assert_eq!(active, BTreeSet::from(["1".to_string()]));
+    }
+
+    #[test]
+    fn test_path_normalization_blocks_device_and_parent_bind_bypasses() {
+        assert!(is_nvidia_or_gpu_device_path("/dev//nvidia0"));
+        assert!(is_nvidia_or_gpu_device_path("/dev/./nvidia0"));
+        assert!(is_nvidia_or_gpu_device_path("/dev/foo/../nvidia1"));
+        assert!(is_nvidia_or_gpu_device_path("/dev//dri/renderD128"));
+        assert_eq!(parse_nvidia_gpu_index_from_path("/dev//nvidia0").as_deref(), Some("0"));
+        assert_eq!(parse_nvidia_gpu_index_from_path("/dev/./nvidia2").as_deref(), Some("2"));
+
+        for dangerous_src in [
+            "/",
+            "///",
+            "/var",
+            "/var/.",
+            "/var/run",
+            "/var/run/",
+            "/var/run/../run",
+            "/run",
+            "/dev",
+            "/dev/",
+            "/dev//nvidia0",
+            "/dev/./nvidia0",
+            "/dev/dri",
+            "/dev/dri/card0",
+            "/var/run//docker.sock",
+        ] {
+            let body = serde_json::json!({
+                "Image": "ubuntu",
+                "HostConfig": { "Binds": [format!("{dangerous_src}:/mnt/x")] }
+            })
+            .to_string();
+            assert!(
+                matches!(
+                    inspect_create_container_request(
+                        body.as_bytes(),
+                        "alice",
+                        1001,
+                        None,
+                        &BTreeSet::new(),
+                        ReconcileMode::Enforce
+                    ),
+                    GuardDecision::Deny { status_code: 403, .. }
+                ),
+                "expected bind source '{dangerous_src}' to be denied"
+            );
+        }
+
+        // Normalized HostConfig.Devices path (/dev//nvidia0, /dev/./nvidia0) is checked against lease
+        let mut allowed = BTreeSet::new();
+        allowed.insert("1".to_string());
+        for dev_path in ["/dev//nvidia0", "/dev/./nvidia0", "/dev//nvidia-caps/nvidia-cap1"] {
+            let body = serde_json::json!({
+                "Image": "ubuntu",
+                "HostConfig": {
+                    "Devices": [{"PathOnHost": dev_path, "PathInContainer": "/dev/nvidia0"}]
+                }
+            })
+            .to_string();
+            assert!(
+                matches!(
+                    inspect_create_container_request(
+                        body.as_bytes(),
+                        "alice",
+                        1001,
+                        Some(&allowed),
+                        &BTreeSet::new(),
+                        ReconcileMode::Enforce
+                    ),
+                    GuardDecision::Deny { status_code: 403, .. }
+                ),
+                "expected device path '{dev_path}' to be denied"
+            );
+        }
+    }
+
+    #[test]
+    fn test_host_config_null_passes_through() {
+        let body = br#"{"Image":"alpine:latest","HostConfig":null}"#;
+        let decision = inspect_create_container_request(
+            body,
+            "alice",
+            1001,
+            None,
+            &BTreeSet::new(),
+            ReconcileMode::Enforce,
+        );
+        assert_eq!(decision, GuardDecision::PassThrough);
+    }
+
+    #[test]
+    fn test_multiple_device_requests_union_effective_gpus_with_trailing_count_zero() {
+        let body = br#"{
+            "Image": "pytorch/pytorch:latest",
+            "Env": ["NVIDIA_VISIBLE_DEVICES=all"],
+            "HostConfig": {
+                "Runtime": "nvidia",
+                "DeviceRequests": [
+                    {"Driver": "nvidia", "DeviceIDs": ["1"], "Capabilities": [["gpu"]]},
+                    {"Driver": "nvidia", "DeviceIDs": ["3", "1"], "Capabilities": [["gpu"]]},
+                    {"Driver": "nvidia", "Count": 0, "Capabilities": [["gpu"]]}
+                ]
+            }
+        }"#;
+        let allowed = BTreeSet::from(["1".to_string(), "3".to_string()]);
+        let decision = inspect_create_container_request(
+            body,
+            "alice",
+            1001,
+            Some(&allowed),
+            &BTreeSet::new(),
+            ReconcileMode::Enforce,
+        );
+        let GuardDecision::Rewrite(rewritten) = decision else {
+            panic!("expected Rewrite, got {decision:?}");
+        };
+        let v: Value = serde_json::from_slice(&rewritten).unwrap();
+        let envs: Vec<&str> = v["Env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            envs.contains(&"NVIDIA_VISIBLE_DEVICES=1,3"),
+            "expected unioned NVIDIA_VISIBLE_DEVICES=1,3, got {envs:?}"
+        );
+        assert_eq!(
+            v["HostConfig"]["DeviceRequests"][2]["DeviceIDs"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn test_docker_hijack_and_exec_route_matching() {
+        assert!(!is_docker_hijack_request("GET", "/_ping"));
+        assert!(!is_docker_hijack_request("GET", "/v1.45/_ping"));
+        assert!(!is_docker_hijack_request("POST", "/containers/create"));
+        assert!(is_docker_hijack_request("POST", "/containers/abc/attach"));
+        assert!(is_docker_hijack_request(
+            "POST",
+            "/v1.45/containers/abc/attach?stream=1"
+        ));
+        assert!(is_docker_hijack_request(
+            "GET",
+            "/v1.45/containers/abc/attach/ws"
+        ));
+        assert!(is_docker_hijack_request("POST", "/v1.45/exec/e123/start"));
+        assert!(!is_docker_hijack_request("POST", "/v1.45/containers/abc/exec"));
+
+        assert!(is_container_exec_create_request(
+            "POST",
+            "/containers/abc/exec"
+        ));
+        assert!(is_container_exec_create_request(
+            "POST",
+            "/v1.45//containers/abc/exec/"
+        ));
+        assert!(!is_container_exec_create_request(
+            "GET",
+            "/v1.45/containers/abc/exec"
+        ));
+    }
+
+    #[test]
+    fn test_exec_create_privileged_blocked_in_enforce() {
+        let priv_exec = br#"{"AttachStdout":true,"Cmd":["sh"],"Privileged":true}"#;
+        assert!(matches!(
+            inspect_exec_create_request(
+                priv_exec,
+                "alice",
+                1001,
+                &BTreeSet::new(),
+                ReconcileMode::Enforce
+            ),
+            GuardDecision::Deny { status_code: 403, .. }
+        ));
+        assert_eq!(
+            inspect_exec_create_request(
+                priv_exec,
+                "alice",
+                1001,
+                &BTreeSet::new(),
+                ReconcileMode::Audit
+            ),
+            GuardDecision::PassThrough
+        );
+        assert_eq!(
+            inspect_exec_create_request(
+                priv_exec,
+                "root",
+                0,
+                &BTreeSet::new(),
+                ReconcileMode::Enforce
+            ),
+            GuardDecision::PassThrough
+        );
+
+        let normal_exec = br#"{"AttachStdout":true,"Cmd":["ls"],"Privileged":false}"#;
+        assert_eq!(
+            inspect_exec_create_request(
+                normal_exec,
+                "alice",
+                1001,
+                &BTreeSet::new(),
+                ReconcileMode::Enforce
+            ),
+            GuardDecision::PassThrough
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upgrade_header_on_ping_forces_connection_close_no_smuggling() {
+        let upstream_sock = std::path::PathBuf::from(format!(
+            "/tmp/gl-ping-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&upstream_sock);
+
+        let upstream_listener = UnixListener::bind(&upstream_sock).unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 4096];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+            )
+            .await
+            .unwrap();
+            let _ = sock.shutdown().await;
+            req_str
+        });
+
+        let (proxy_side, mut client_side) = UnixStream::pair().unwrap();
+        let state = Arc::new(RwLock::new(GuardLeaseSnapshot::default()));
+        let upstream_path = upstream_sock.clone();
+        let proxy_task = tokio::spawn(async move {
+            handle_proxy_client(proxy_side, &upstream_path, state, ReconcileMode::Enforce).await
+        });
+
+        // Client attempts keep-alive + Upgrade smuggling on /_ping followed by a pipelined POST /containers/create
+        let smuggle = concat!(
+            "GET /_ping HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Connection: keep-alive, Upgrade\r\n",
+            "Upgrade: tcp\r\n\r\n",
+            "POST /containers/create HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Content-Length: 2\r\n\r\n{}"
+        );
+        client_side.write_all(smuggle.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        client_side.read_to_end(&mut resp).await.unwrap();
+
+        proxy_task.await.unwrap().unwrap();
+        let forwarded = upstream_task.await.unwrap();
+        let _ = std::fs::remove_file(&upstream_sock);
+
+        assert!(
+            forwarded.contains("Connection: close\r\n"),
+            "expected Connection: close forwarded to upstream, got:\n{forwarded}"
+        );
+        assert!(
+            !forwarded.to_ascii_lowercase().contains("upgrade:"),
+            "expected Upgrade header stripped on /_ping, got:\n{forwarded}"
+        );
+        assert!(
+            !forwarded.contains("POST /containers/create"),
+            "smuggled second request must not reach upstream:\n{forwarded}"
+        );
+        assert!(String::from_utf8_lossy(&resp).ends_with("OK"));
+    }
+
+    #[tokio::test]
+    async fn test_upgrade_non_101_on_hijack_path_blocks_smuggling() {
+        let upstream_sock = std::path::PathBuf::from(format!(
+            "/tmp/gl-hijack-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&upstream_sock);
+
+        let upstream_listener = UnixListener::bind(&upstream_sock).unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 4096];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let mut collected = req_buf[..n].to_vec();
+            // Simulate dockerd replying 404 without Connection: close (keep-alive)
+            sock.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found",
+            )
+            .await
+            .unwrap();
+            // Drain until guard half-closes upstream; verify no second request arrives
+            let mut extra = vec![0u8; 4096];
+            while let Ok(m) = sock.read(&mut extra).await {
+                if m == 0 {
+                    break;
+                }
+                collected.extend_from_slice(&extra[..m]);
+            }
+            let _ = sock.shutdown().await;
+            String::from_utf8_lossy(&collected).to_string()
+        });
+
+        let (proxy_side, mut client_side) = UnixStream::pair().unwrap();
+        let state = Arc::new(RwLock::new(GuardLeaseSnapshot::default()));
+        let upstream_path = upstream_sock.clone();
+        let proxy_task = tokio::spawn(async move {
+            handle_proxy_client(proxy_side, &upstream_path, state, ReconcileMode::Enforce).await
+        });
+
+        // Client sends Upgrade on an allowed hijack path followed by a pipelined POST /containers/create
+        let smuggle = concat!(
+            "POST /containers/nonexistent/attach HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: tcp\r\n",
+            "Content-Length: 0\r\n\r\n",
+            "POST /containers/create HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Content-Length: 31\r\n\r\n",
+            "{\"HostConfig\":{\"Privileged\":true}}"
+        );
+        client_side.write_all(smuggle.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        client_side.read_to_end(&mut resp).await.unwrap();
+
+        proxy_task.await.unwrap().unwrap();
+        let forwarded = upstream_task.await.unwrap();
+        let _ = std::fs::remove_file(&upstream_sock);
+
+        assert!(
+            !forwarded.contains("POST /containers/create"),
+            "smuggled second request must not reach upstream after non-101 hijack response:\n{forwarded}"
+        );
+        assert!(String::from_utf8_lossy(&resp).contains("404 Not Found"));
+        assert!(String::from_utf8_lossy(&resp).ends_with("not found"));
     }
 }

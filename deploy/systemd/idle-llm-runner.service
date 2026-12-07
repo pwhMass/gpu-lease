@@ -7,6 +7,12 @@ Wants=network-online.target
 Type=simple
 User=idle-llm
 SupplementaryGroups=docker
+Environment=IDLE_LLM_GPU_COUNT=1
+Environment=IDLE_LLM_ENGINE_MODE=docker
+Environment=SGLANG_ENGINE_URL=http://127.0.0.1:30000
+Environment=IDLE_LLM_READY_TIMEOUT_SECS=360
+Environment=IDLE_LLM_COOLDOWN_SECS=0
+Environment=IDLE_LLM_RETRY_SECS=60
 EnvironmentFile=/etc/gpu-lease/idle-llm.env
 ExecStart=/usr/local/bin/idle-llm-runner \
   --lease-server ${GPU_LEASE_SERVER} \

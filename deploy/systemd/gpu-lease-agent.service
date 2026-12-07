@@ -1,6 +1,6 @@
 [Unit]
 Description=gpu-lease node agent (nvidia-smi probe, systemd slice reconciler, graceful eviction)
-After=network-online.target tailscaled.service
+After=network-online.target tailscaled.service docker.service
 Wants=network-online.target
 
 [Service]

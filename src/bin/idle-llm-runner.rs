@@ -143,11 +143,38 @@ fn read_lease_event(lease_file: &Path, lease_id: &str) -> Option<Option<LeaseSta
     )
 }
 
+const RENEW_DEBOUNCE: Duration = Duration::from_secs(30);
+const SYNC_GRACE: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeOutcome {
+    Ready,
+    Failed,
+    Shutdown,
+}
+
 fn is_preempt_or_release(status: LeaseStatus) -> bool {
     matches!(
         status,
         LeaseStatus::Preempted | LeaseStatus::GracePeriod | LeaseStatus::Released
     )
+}
+
+fn should_attempt_renew(
+    last_renew_attempt: &Option<(String, Instant)>,
+    lease_id: &str,
+    now: Instant,
+) -> bool {
+    match last_renew_attempt {
+        Some((prev_id, prev_at)) if prev_id == lease_id => {
+            now.saturating_duration_since(*prev_at) >= RENEW_DEBOUNCE
+        }
+        _ => true,
+    }
+}
+
+fn lease_missing_is_fatal(seen_in_lease_file: bool, acquired_at: Instant, now: Instant) -> bool {
+    seen_in_lease_file || now.saturating_duration_since(acquired_at) >= SYNC_GRACE
 }
 
 async fn node_has_free_gpus(http: &reqwest::Client, cli: &Cli) -> Option<bool> {
@@ -231,22 +258,27 @@ async fn probe_models_ready(http: &reqwest::Client, engine_url: &str) -> bool {
         .is_ok_and(|r| r.status().is_success())
 }
 
-async fn engine_wake_up(http: &reqwest::Client, cli: &Cli, lease_id: &str) -> bool {
+async fn engine_wake_up(
+    http: &reqwest::Client,
+    cli: &Cli,
+    lease_id: &str,
+    acquired_at: Instant,
+) -> WakeOutcome {
     match cli.engine_mode {
         EngineMode::Vllm => {
             let url = format!("{}/wake_up", cli.engine_url.trim_end_matches('/'));
             match http.post(&url).send().await {
                 Ok(r) if r.status().is_success() => {
                     info!(url = %url, "vLLM inference engine woke up");
-                    true
+                    WakeOutcome::Ready
                 }
                 Ok(r) => {
                     warn!(url = %url, status = %r.status(), "vLLM wake_up returned non-2xx");
-                    false
+                    WakeOutcome::Failed
                 }
                 Err(e) => {
                     warn!(url = %url, error = %e, "vLLM wake_up request failed");
-                    false
+                    WakeOutcome::Failed
                 }
             }
         }
@@ -258,47 +290,58 @@ async fn engine_wake_up(http: &reqwest::Client, cli: &Cli, lease_id: &str) -> bo
             match http.post(&url).json(&json!({})).send().await {
                 Ok(r) if r.status().is_success() => {
                     info!(url = %url, "SGLang inference engine resumed memory occupation");
-                    true
+                    WakeOutcome::Ready
                 }
                 Ok(r) => {
                     warn!(url = %url, status = %r.status(), "SGLang resume_memory_occupation returned non-2xx");
-                    false
+                    WakeOutcome::Failed
                 }
                 Err(e) => {
                     warn!(url = %url, error = %e, "SGLang resume_memory_occupation request failed");
-                    false
+                    WakeOutcome::Failed
                 }
             }
         }
         EngineMode::Docker => {
             let Some(container) = cli.docker_container.as_deref() else {
                 warn!("--docker-container is required when --engine-mode=docker");
-                return false;
+                return WakeOutcome::Failed;
             };
             if !docker_start_container(container) {
-                return false;
+                return WakeOutcome::Failed;
             }
             let deadline = Instant::now() + Duration::from_secs(cli.ready_timeout_secs.max(10));
+            let mut seen_in_lease_file = false;
             while Instant::now() < deadline {
-                if let Some(Some(ev)) = read_lease_event(&cli.lease_file, lease_id) {
-                    if is_preempt_or_release(ev) {
-                        info!(lease_id = %lease_id, event = ?ev, "spot lease preempted during container startup");
-                        return false;
+                match read_lease_event(&cli.lease_file, lease_id) {
+                    Some(Some(ev)) => {
+                        seen_in_lease_file = true;
+                        if is_preempt_or_release(ev) {
+                            info!(lease_id = %lease_id, event = ?ev, "spot lease preempted during container startup");
+                            return WakeOutcome::Failed;
+                        }
                     }
+                    Some(None) => {
+                        if lease_missing_is_fatal(seen_in_lease_file, acquired_at, Instant::now()) {
+                            info!(lease_id = %lease_id, "spot lease disappeared from state file during container startup");
+                            return WakeOutcome::Failed;
+                        }
+                    }
+                    None => {}
                 }
                 if !docker_container_running(container) {
                     warn!(container = container, "docker container exited before becoming ready");
-                    return false;
+                    return WakeOutcome::Failed;
                 }
                 if probe_models_ready(http, &cli.engine_url).await {
                     info!(container = container, url = %cli.engine_url, "docker inference engine ready");
-                    return true;
+                    return WakeOutcome::Ready;
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(3)) => {}
                     _ = shutdown_signal() => {
                         info!("shutdown signal received during container startup");
-                        return false;
+                        return WakeOutcome::Shutdown;
                     }
                 }
             }
@@ -307,7 +350,7 @@ async fn engine_wake_up(http: &reqwest::Client, cli: &Cli, lease_id: &str) -> bo
                 timeout_secs = cli.ready_timeout_secs,
                 "docker inference engine timed out waiting for /v1/models"
             );
-            false
+            WakeOutcome::Failed
         }
     }
 }
@@ -518,22 +561,32 @@ async fn main() -> Result<()> {
         info!(lease_id = %lease_id, gpus = ?gpus, "acquired Spot lease");
 
         // 2. 启动/唤醒本地推理引擎并通知外部独立网关上线
-        if !engine_wake_up(&http, &cli, &lease_id).await {
-            warn!(lease_id = %lease_id, "engine failed to wake/start; rolling back Spot lease");
-            run_hook(cli.gateway_on_down_cmd.as_deref(), &cli.node, &gpus);
-            engine_sleep(&http, &cli).await;
-            release_lease(&http, &cli, &lease_id).await;
-            if sleep_or_shutdown(Duration::from_secs(cli.retry_secs.max(5))).await {
+        match engine_wake_up(&http, &cli, &lease_id, acquired_at).await {
+            WakeOutcome::Ready => {}
+            WakeOutcome::Shutdown => {
+                info!(lease_id = %lease_id, "shutdown signal received during engine startup; rolling back Spot lease and exiting");
+                run_hook(cli.gateway_on_down_cmd.as_deref(), &cli.node, &gpus);
+                engine_sleep(&http, &cli).await;
+                release_lease(&http, &cli, &lease_id).await;
                 return Ok(());
             }
-            continue;
+            WakeOutcome::Failed => {
+                warn!(lease_id = %lease_id, "engine failed to wake/start; rolling back Spot lease");
+                run_hook(cli.gateway_on_down_cmd.as_deref(), &cli.node, &gpus);
+                engine_sleep(&http, &cli).await;
+                release_lease(&http, &cli, &lease_id).await;
+                if sleep_or_shutdown(Duration::from_secs(cli.retry_secs.max(5))).await {
+                    return Ok(());
+                }
+                continue;
+            }
         }
         run_hook(cli.gateway_on_up_cmd.as_deref(), &cli.node, &gpus);
 
         // 3. 持续监听本机状态文件；遇到 PREEMPTED / GRACE_PERIOD / RELEASED 立刻优雅撤离
         let mut yielded = false;
         let mut seen_in_lease_file = false;
-        let sync_grace = Duration::from_secs(20);
+        let mut last_renew_attempt: Option<(String, Instant)> = None;
 
         while !yielded {
             if sleep_or_shutdown(Duration::from_secs(cli.watch_secs.max(1))).await {
@@ -563,18 +616,22 @@ async fn main() -> Result<()> {
             match found {
                 Some(LeaseStatus::ExpiringSoon) => {
                     seen_in_lease_file = true;
-                    // 无竞争快到期时主动续约
-                    let renew_url = format!(
-                        "{}/api/leases/{}/renew",
-                        cli.lease_server.trim_end_matches('/'),
-                        lease_id
-                    );
-                    let _ = http
-                        .post(&renew_url)
-                        .bearer_auth(&cli.lease_token)
-                        .json(&json!({"add_hours": cli.lease_hours.max(0.5)}))
-                        .send()
-                        .await;
+                    let now = Instant::now();
+                    if should_attempt_renew(&last_renew_attempt, &lease_id, now) {
+                        last_renew_attempt = Some((lease_id.clone(), now));
+                        // 无竞争快到期时主动续约（同租约 30s 防抖）
+                        let renew_url = format!(
+                            "{}/api/leases/{}/renew",
+                            cli.lease_server.trim_end_matches('/'),
+                            lease_id
+                        );
+                        let _ = http
+                            .post(&renew_url)
+                            .bearer_auth(&cli.lease_token)
+                            .json(&json!({"add_hours": cli.lease_hours.max(0.5)}))
+                            .send()
+                            .await;
+                    }
                 }
                 Some(ev) if is_preempt_or_release(ev) => {
                     seen_in_lease_file = true;
@@ -590,7 +647,7 @@ async fn main() -> Result<()> {
                 }
                 None => {
                     // 等待 gpu-lease-agent 首次将新租约同步落盘，避免刚获批即误判退出
-                    if !seen_in_lease_file && acquired_at.elapsed() < sync_grace {
+                    if !lease_missing_is_fatal(seen_in_lease_file, acquired_at, Instant::now()) {
                         continue;
                     }
                     info!(lease_id = %lease_id, "spot lease no longer present in state file; yielding GPU");
@@ -605,5 +662,136 @@ async fn main() -> Result<()> {
         if sleep_or_shutdown(Duration::from_secs(cli.retry_secs.max(5))).await {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_preempt_or_release() {
+        assert!(is_preempt_or_release(LeaseStatus::Preempted));
+        assert!(is_preempt_or_release(LeaseStatus::GracePeriod));
+        assert!(is_preempt_or_release(LeaseStatus::Released));
+        assert!(!is_preempt_or_release(LeaseStatus::Active));
+        assert!(!is_preempt_or_release(LeaseStatus::ExpiringSoon));
+        assert!(!is_preempt_or_release(LeaseStatus::Queued));
+    }
+
+    #[test]
+    fn test_should_attempt_renew_debounce() {
+        let base = Instant::now();
+        assert!(should_attempt_renew(&None, "lease-1", base));
+
+        let last = Some(("lease-1".to_string(), base));
+        assert!(!should_attempt_renew(
+            &last,
+            "lease-1",
+            base + Duration::from_secs(1)
+        ));
+        assert!(!should_attempt_renew(
+            &last,
+            "lease-1",
+            base + Duration::from_secs(29)
+        ));
+        assert!(should_attempt_renew(
+            &last,
+            "lease-1",
+            base + Duration::from_secs(30)
+        ));
+        // Different lease ID is never blocked by previous lease's debounce
+        assert!(should_attempt_renew(
+            &last,
+            "lease-2",
+            base + Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn test_lease_missing_is_fatal() {
+        let acquired = Instant::now();
+        assert!(!lease_missing_is_fatal(
+            false,
+            acquired,
+            acquired + Duration::from_secs(5)
+        ));
+        assert!(lease_missing_is_fatal(
+            true,
+            acquired,
+            acquired + Duration::from_secs(1)
+        ));
+        assert!(lease_missing_is_fatal(
+            false,
+            acquired,
+            acquired + SYNC_GRACE
+        ));
+    }
+
+    #[test]
+    fn test_read_lease_event_states() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "idle-llm-runner-test-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_path);
+
+        // Missing file -> None
+        assert_eq!(read_lease_event(&tmp_path, "L-1"), None);
+
+        // Malformed JSON -> None
+        fs::write(&tmp_path, "{bad json").unwrap();
+        assert_eq!(read_lease_event(&tmp_path, "L-1"), None);
+
+        // Valid state file with one lease
+        let payload = serde_json::json!({
+            "leases": [{
+                "event": "EXPIRING_SOON",
+                "lease_id": "L-1",
+                "node": "node-a",
+                "kind": "gpu",
+                "resource_ids": ["0"],
+                "priority": "SPOT",
+                "remaining_seconds": 120,
+                "grace_remaining_seconds": 0,
+                "can_renew": true,
+                "next_actions": []
+            }]
+        });
+        fs::write(&tmp_path, payload.to_string()).unwrap();
+
+        assert_eq!(
+            read_lease_event(&tmp_path, "L-1"),
+            Some(Some(LeaseStatus::ExpiringSoon))
+        );
+        assert_eq!(read_lease_event(&tmp_path, "L-MISSING"), Some(None));
+
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_cli_parses_empty_optional_string_flags() {
+        let cli = Cli::try_parse_from([
+            "idle-llm-runner",
+            "--lease-server",
+            "http://127.0.0.1:8787",
+            "--lease-token",
+            "tok",
+            "--node",
+            "node-a",
+            "--engine-mode",
+            "sglang",
+            "--docker-container",
+            "",
+            "--gateway-on-up-cmd",
+            "",
+            "--gateway-on-down-cmd",
+            "",
+        ])
+        .expect("empty optional string flags should parse cleanly");
+        assert_eq!(cli.engine_mode, EngineMode::Sglang);
+        assert_eq!(cli.docker_container.as_deref(), Some(""));
+        assert_eq!(cli.gateway_on_up_cmd.as_deref(), Some(""));
+        assert_eq!(cli.gateway_on_down_cmd.as_deref(), Some(""));
     }
 }

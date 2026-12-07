@@ -9,6 +9,10 @@
 - 文档结构清晰：`README.md`（极简入口）+ `docs/user-guide.md`（MCP 置顶 + 排队策略 + Web 面板）+ `docs/install.md`（简单安装手册）+ `docs/features.md`（详细功能手册），全量脱敏。
 
 ## 最近变更
+- 2026-12-08：安全与稳定性加固（仅本地源码与离线测试，未部署到节点）：
+  - `docker_guard.rs`：修复 `Upgrade` keep-alive 走私（非 hijack 路径剥离 `Upgrade` 并强制 `Connection: close`，hijack 路径仅在上游返回 `101` 时进入双向透传）、拦截 `POST /containers/{id}/exec` 的 `Privileged: true`、规范化设备与绑定挂载路径（拦截 `/dev//nvidia0`、`/`、`/var`、`/var/run`、`/run`、`/dev`）、允许 `HostConfig: null` 透传、合并多条 `DeviceRequests` 选中卡集合。
+  - `idle-llm-runner.rs`：修复 Docker 启动期间 `SIGTERM` 被吞导致重申租约循环、`ExpiringSoon` 每秒重复续租（加 30s 去重）与启动等待期租约消失未中止问题，补充 `#[cfg(test)]` 单元测试；`gpu-lease-agent.service` 补 `After=docker.service`，`idle-llm-runner.service` 补可选环境变量默认值。
+  - 验证：`cargo test --locked` 138/138 通过（0 警告），含独立 diff 审查与 hijack 走私回归测试。
 - 2026-12-08：补齐 `idle-llm-runner` 三引擎模式、空闲冷却与优雅让卡的 `docs/features.md` / `docs/install.md` 文档同步；全量 `cargo test --locked` 通过，并复核脱敏后同步 `public-release` 推送远端。
 - 2026-12-07：升级 `idle-llm-runner` 支持 `docker` / `sglang` / `vllm` 三种引擎模式、空闲冷却期（`--idle-cooldown-secs`）、`SIGTERM` 优雅让卡与启动状态文件同步竞态修复，已在 RTX PRO 6000 节点启用 `idle-llm-runner.service` 托管 Qwen4-35B 容器（Docker 模式 + 5 分钟空闲冷却）。
 - 2026-12-07：短租约 `EXPIRING_SOON` 阈值改为 `min(15m, duration/3)` 避免短租约刚建即触发快到期，`/api/leases/:id/wait` 新增 `ignore_status` 参数支持忽略已处理告警继续阻塞，并将 MCP `instructions` 细化为按场景自动二选一的默认路由（`QUEUED`/`SPOT`/无定时器默认 `curl -sSN`，`NORMAL` 长租约默认宿主定时器）。
