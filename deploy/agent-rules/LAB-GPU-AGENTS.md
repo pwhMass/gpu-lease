@@ -2,7 +2,7 @@
 
 1. **先看全局再申请**：运行任何需要 GPU 的训练/评测前，先调用 MCP 工具 `resource_overview(kind="gpu")` 查看各节点 GPU 型号（`labels.model`）、显存占用、是否标记 `UNREGISTERED_BUSY` 以及当前 `active_leases` / `queued_leases`，避免误撞未登记进程。
 2. **用卡前先申请（默认独占，支持共享与排队）**：调用 `resource_request(kind="gpu", count=<卡数>, hours=<时长>, label_selector=<可选型号过滤>, task_name=<任务名>, idempotency_key=<唯一键>)`（默认 `share_mode="exclusive"` 整卡独占，省略即可；仅在明确需要多人拼卡时可选 `share_mode="shared"` 并填 `vram_gb`；若当前全忙，可设 `wait_if_busy=true`、`queue_ttl_hours=<默认6h>` 进入轻量 FIFO 排队，持卡人释放后自动晋升，放弃排队直接调 `resource_release(lease_id)`）。
-3. **可选后台监听（GPU 节点本机 enforce 模式）**：拿到 `lease_id` 并启动长训练后，若本机存在 `/run/gpu-leases/${USER}.json`，可用后台 Shell 命令运行：
+3. **可选后台监听（GPU 节点本机，`audit` / `enforce` 通用）**：拿到 `lease_id` 并启动长训练后，若本机存在 `/run/gpu-leases/${USER}.json`，可用后台 Shell 命令运行：
    ```bash
    gpu-lease-wait --lease-file "/run/gpu-leases/${USER}.json" --lease-id "<lease_id>"
    ```

@@ -221,6 +221,8 @@ async fn main() -> Result<()> {
 
     // 记住曾经在本机持有过租约的用户，确保释放后也会被调谐回“零卡放行”
     let mut known_users: BTreeSet<String> = BTreeSet::new();
+    // 记住曾经写入过本机状态 JSON 的用户，确保无活跃租约时清空 leases[] 唤醒 gpu-lease-wait
+    let mut known_state_users: BTreeSet<String> = BTreeSet::new();
 
     info!(
         node = %cli.node,
@@ -356,31 +358,42 @@ async fn main() -> Result<()> {
             }
             if mode == ReconcileMode::Enforce {
                 let _ = write_user_env_file(&cli.state_dir, &linux_user, &[]);
-                let _ = write_user_lease_state(&cli.state_dir, &linux_user, &[], resp.server_time);
             }
             known_users.remove(&linux_user);
         }
 
-        // 2. 按用户写入 /run/gpu-leases/<linux_user>.json（供 gpu-lease-wait 监听唤醒；audit 模式下不落盘）
-        if mode == ReconcileMode::Enforce {
-            let mut payloads_by_user: BTreeMap<String, Vec<ActionPayload>> = BTreeMap::new();
-            for lease in &resp.active_leases {
-                let linux_user = resp
-                    .linux_user_map
-                    .get(&lease.platform_user)
-                    .cloned()
-                    .unwrap_or_else(|| lease.platform_user.clone());
-                payloads_by_user
-                    .entry(linux_user)
-                    .or_default()
-                    .push(ActionPayload::from_lease(lease, resp.server_time, true));
+        // 2. 按用户写入 /run/gpu-leases/<linux_user>.json（audit / enforce 统一落盘，供本机 gpu-lease-wait 监听唤醒；纯状态文件无管控副作用）
+        let mut payloads_by_user: BTreeMap<String, Vec<ActionPayload>> = BTreeMap::new();
+        for lease in &resp.active_leases {
+            let linux_user = resp
+                .linux_user_map
+                .get(&lease.platform_user)
+                .cloned()
+                .unwrap_or_else(|| lease.platform_user.clone());
+            payloads_by_user
+                .entry(linux_user)
+                .or_default()
+                .push(ActionPayload::from_lease(lease, resp.server_time, true));
+        }
+        let current_state_users: BTreeSet<String> = payloads_by_user.keys().cloned().collect();
+        for linux_user in known_state_users
+            .difference(&current_state_users)
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            if let Err(e) =
+                write_user_lease_state(&cli.state_dir, &linux_user, &[], resp.server_time)
+            {
+                warn!(user = %linux_user, error = %e, "clear user lease state failed");
             }
-            for (linux_user, payloads) in &payloads_by_user {
-                if let Err(e) =
-                    write_user_lease_state(&cli.state_dir, linux_user, payloads, resp.server_time)
-                {
-                    warn!(user = %linux_user, error = %e, "write user lease state failed");
-                }
+            known_state_users.remove(&linux_user);
+        }
+        for (linux_user, payloads) in &payloads_by_user {
+            known_state_users.insert(linux_user.clone());
+            if let Err(e) =
+                write_user_lease_state(&cli.state_dir, linux_user, payloads, resp.server_time)
+            {
+                warn!(user = %linux_user, error = %e, "write user lease state failed");
             }
         }
 

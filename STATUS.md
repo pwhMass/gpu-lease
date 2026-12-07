@@ -9,6 +9,7 @@
 - 文档结构清晰：`README.md`（极简入口）+ `docs/user-guide.md`（MCP 置顶 + 排队策略 + Web 面板）+ `docs/install.md`（简单安装手册）+ `docs/features.md`（详细功能手册），全量脱敏。
 
 ## 最近变更
+- 2026-12-07：统一 `audit` 与 `enforce` 模式的 `/run/gpu-leases/<user>.json` 状态文件落盘，使 `audit` 过渡态节点也可直接使用 `gpu-lease-wait` 后台监听唤醒；同步更新 MCP `instructions`、`LAB-GPU-AGENTS.md` 及全套文档。
 - 2026-12-07：落地半自觉排队与 MCP 体验升级，并已部署到线上控制面 `lab-control`：明确 `exclusive` 默认独占与 `gpu-lease-wait` 写入 MCP `instructions` 与手册；有他人排队时 MCP 允许累计 `2h` 收尾加时并自动顺延排队者 `queue_ttl`，超限需人类在 Web 面板填理由确认；新增疑似空转（≥30m 且 0 进程）标黄提醒、Web 面板忙时排队开关/队列展示，以及留言板主题回复与级联删除。
 - 2026-12-07：完成 `gpt-6.2-sol` 交叉审计修复（阻断 HTTP keep-alive/pipeline 复用绕过、大小写无关 JSON 校验与畸形 Fail-Closed、覆盖镜像 `gpu-lease.exempt` 标签、按内核 UID+截止时间缓存门禁快照、未知归属 PID 保护及监听/上游路径防重合）；在闲置 RTX 5060 Ti 节点完成 5 场景实机 `enforce` 验证（裸机进程、非 GPU 容器、无租约拦截、未托管非 root 容器防误杀、托管容器到期 `docker stop` 全通过且零残留）；同步重写 MCP 置顶版 [user-guide.md](docs/user-guide.md)。
 - 2026-12-07：新增可选 Docker GPU 门禁 Unix Socket 代理（`src/docker_guard.rs`，默认关闭，通过 `GPU_LEASE_DOCKER_GUARD_SOCKET` 按需开启：非 GPU 容器透传，GPU 容器按 `SO_PEERCRED` 校验租约并注入 `gpu-lease.owner` 标签）；同步升级 `gpu-lease-agent` 容器感知防误杀清场逻辑。

@@ -98,8 +98,8 @@ sudo -E gpu-lease-agent \
 
 | 模式 | 会做什么 | 不会做什么 | 适用阶段 |
 | :--- | :--- | :--- | :--- |
-| **`audit`（默认）** | 每 5 秒采集 `nvidia-smi` 显存/利用率/进程并上报控制面；在面板上标出未登记的「实机占用」 | **不修改** `systemd` 设备权限，**不写入**环境文件，**不杀**任何进程 | 刚上线、以透明登记与口头协作为主 |
-| **`enforce`** | 按租约动态放行/收回 `user-<UID>.slice` 下的 `/dev/nvidia*` 设备，写入 `/run/gpu-leases/<user>.{env,json}`；到期过宽限期后按 `SIGUSR1 → SIGTERM → SIGKILL` 清理未获批 GPU 进程 | 不动豁免名单（默认 `root`，可通过 `GPU_LEASE_EVICT_EXEMPT_USERS` 配置）；控制面断网时保持现状（Fail-Open） | 规则稳定后启用强管控 |
+| **`audit`（默认）** | 每 5 秒采集 `nvidia-smi` 显存/利用率/进程并上报控制面，在面板标出「实机占用」；同步写入 `/run/gpu-leases/<user>.json` 供本机 `gpu-lease-wait` 监听唤醒 | **不修改** `systemd` 设备权限，**不写入** `.env` 环境变量文件，**不杀**任何进程 | 刚上线、以透明登记与口头协作为主 |
+| **`enforce`** | 在 `audit` 基础上，按租约动态放行/收回 `user-<UID>.slice` 下的 `/dev/nvidia*` 设备、写入 `/run/gpu-leases/<user>.env`；到期过宽限期后按 `SIGUSR1 → SIGTERM → SIGKILL` 清理未获批 GPU 进程 | 不动豁免名单（默认 `root`，可通过 `GPU_LEASE_EVICT_EXEMPT_USERS` 配置）；控制面断网时保持现状（Fail-Open） | 规则稳定后启用强管控 |
 
 > **重要安全提醒（`enforce` 隔离边界与可选 Docker GPU 门禁）**  
 > `enforce` 依赖 Linux `systemd` 的 `user-<UID>.slice`（cgroups 设备白名单）约束普通用户的 SSH / 终端会话；拥有 `sudo` 或 `docker` 组权限的用户可绕过该限制。  

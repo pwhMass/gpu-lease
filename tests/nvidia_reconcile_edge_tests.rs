@@ -475,7 +475,7 @@ mod agent_ticks {
     }
 
     #[tokio::test]
-    async fn audit_leaves_existing_state_alone_and_runs_no_systemctl() {
+    async fn audit_updates_lease_json_for_wait_without_touching_env_or_systemctl() {
         let scratch = TestDir::new();
         let root = scratch.join("agent");
         let state = root.join("state");
@@ -488,13 +488,16 @@ mod agent_ticks {
         run_agent_ticks(&root, "audit").await;
 
         assert!(!root.join("systemctl.log").exists());
-        let actual = (
-            fs::read_to_string(json).unwrap(),
-            fs::read_to_string(env).unwrap(),
-        );
         assert_eq!(
-            actual,
-            ("{}\n".into(), "export CUDA_VISIBLE_DEVICES=\"7\"\n".into())
+            fs::read_to_string(env).unwrap(),
+            "export CUDA_VISIBLE_DEVICES=\"7\"\n"
+        );
+        let doc = read_state(&state, "local-alice");
+        assert_eq!(doc["user"], "local-alice");
+        assert_eq!(doc["leases"], json!([]));
+        assert_eq!(
+            doc["updated_at"],
+            (now() + Duration::seconds(1)).to_rfc3339()
         );
         assert_eq!(fs::read_dir(state).unwrap().count(), 2);
     }

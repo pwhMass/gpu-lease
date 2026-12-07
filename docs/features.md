@@ -85,10 +85,10 @@
 ## 五、权限管控与可选 Docker GPU 门禁
 
 ### 1. 节点模式：`audit` vs `enforce`
-- **`audit`（默认）**：纯只读观测，每 5 秒上报 `nvidia-smi` 状态，不改 cgroups、不写环境文件、不杀进程。
+- **`audit`（默认，平滑过渡态）**：每 5 秒上报 `nvidia-smi` 状态，并统一写入 `/run/gpu-leases/<user>.json` 供本机 `gpu-lease-wait` 监听唤醒；**不改** cgroups、**不写** `.env`、**不杀**进程。
 - **`enforce`**：
-  - 按租约动态执行 `systemctl set-property --runtime user-<UID>.slice DevicePolicy=closed DeviceAllow=/dev/nvidiaX rwm`。
-  - 写入 `/run/gpu-leases/<user>.{env,json}` 供登录 Shell 与 `gpu-lease-wait` 使用。
+  - 在 `audit` 基础上，按租约动态执行 `systemctl set-property --runtime user-<UID>.slice DevicePolicy=closed DeviceAllow=/dev/nvidiaX rwm`。
+  - 额外写入 `/run/gpu-leases/<user>.env` 供登录 Shell 自动同步 `CUDA_VISIBLE_DEVICES`。
   - 过期且超出宽限期后，按 `SIGUSR1 → SIGTERM → SIGKILL` 清理未获批的裸机进程；默认豁免 `GPU_LEASE_EVICT_EXEMPT_USERS=root`；控制面失联时保持现状（Fail-Open）。
 
 ### 2. 容器感知防误杀清场
