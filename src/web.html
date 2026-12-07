@@ -386,6 +386,48 @@
   </header>
 
   <main>
+    <section style="border-color:rgba(96,165,250,0.4);background:linear-gradient(135deg,rgba(59,130,246,0.12),rgba(17,24,39,0.75));padding:14px 18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="badge blue">推荐优先使用 MCP</span>
+            <strong style="font-size:14px;">本平台主要面向 AI Coding Agent，建议先接入 MCP 自动查卡、申请（默认独占）、排队与释放</strong>
+          </div>
+          <div class="muted" style="margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span>MCP 地址（Streamable HTTP + Bearer Token）：</span>
+            <code id="mcpEndpointUrl" style="color:var(--text);background:rgba(15,23,42,0.7);padding:2px 8px;border-radius:6px;">/mcp</code>
+            <button class="secondary sm" onclick="copyMcpText('url')">复制地址</button>
+          </div>
+        </div>
+      </div>
+      <details style="margin-top:10px;padding:8px 12px;background:var(--card-inner);border-radius:8px;">
+        <summary style="font-size:12px;cursor:pointer;color:var(--accent);">展开 1 分钟客户端接入配置（Codex / Claude Code / 通用 MCP JSON）</summary>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-top:10px;">
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+              <span class="field-label">Codex (<code>~/.codex/config.toml</code>)</span>
+              <button class="ghost sm" onclick="copyMcpText('codex')">复制</button>
+            </div>
+            <pre id="mcpSnippetCodex" style="margin:0;font-size:12px;"></pre>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+              <span class="field-label">Claude Code (CLI 一行添加)</span>
+              <button class="ghost sm" onclick="copyMcpText('claude')">复制</button>
+            </div>
+            <pre id="mcpSnippetClaude" style="margin:0;font-size:12px;"></pre>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+              <span class="field-label">通用 MCP JSON (Cursor / Antigravity 等)</span>
+              <button class="ghost sm" onclick="copyMcpText('json')">复制</button>
+            </div>
+            <pre id="mcpSnippetJson" style="margin:0;font-size:12px;"></pre>
+          </div>
+        </div>
+      </details>
+    </section>
+
     <div class="stats-row">
       <div class="stat-card">
         <span class="stat-label">在线节点</span>
@@ -1443,6 +1485,70 @@
       await refreshAll();
     }
 
+    function getMcpSnippets() {
+      const url = `${window.location.origin}/mcp`;
+      const tok = tokenEl.value.trim() || '<你的API_Key>';
+      return {
+        url,
+        codex: `[mcp_servers.gpu-lease]\nurl = "${url}"\nhttp_headers = { Authorization = "Bearer ${tok}" }`,
+        claude: `claude mcp add --transport http gpu-lease ${url} \\\n  --header "Authorization: Bearer ${tok}"`,
+        json: JSON.stringify({
+          mcpServers: {
+            'gpu-lease': {
+              url,
+              headers: { Authorization: `Bearer ${tok}` }
+            }
+          }
+        }, null, 2),
+      };
+    }
+
+    function renderMcpGuide() {
+      const url = `${window.location.origin}/mcp`;
+      const placeholder = '<你的API_Key>';
+      const elUrl = document.getElementById('mcpEndpointUrl');
+      if (elUrl) elUrl.textContent = url;
+      const elCodex = document.getElementById('mcpSnippetCodex');
+      if (elCodex) elCodex.textContent = `[mcp_servers.gpu-lease]\nurl = "${url}"\nhttp_headers = { Authorization = "Bearer ${placeholder}" }`;
+      const elClaude = document.getElementById('mcpSnippetClaude');
+      if (elClaude) elClaude.textContent = `claude mcp add --transport http gpu-lease ${url} \\\n  --header "Authorization: Bearer ${placeholder}"`;
+      const elJson = document.getElementById('mcpSnippetJson');
+      if (elJson) {
+        elJson.textContent = JSON.stringify({
+          mcpServers: {
+            'gpu-lease': {
+              url,
+              headers: { Authorization: `Bearer ${placeholder}` }
+            }
+          }
+        }, null, 2);
+      }
+    }
+
+    async function copyMcpText(kind) {
+      const snippets = getMcpSnippets();
+      const text = snippets[kind] || snippets.url;
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        const usedRealTok = kind !== 'url' && Boolean(tokenEl.value.trim());
+        toast(usedRealTok ? '已复制配置（已自动填入你当前 Token）' : '已复制到剪贴板', 'ok');
+      } catch (_) {
+        toast('复制失败，请手动选中复制', 'err');
+      }
+    }
+
+    renderMcpGuide();
     if (tokenEl.value.trim()) refreshAll();
     setInterval(refreshAll, 5000);
   </script>
