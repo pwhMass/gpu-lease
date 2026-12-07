@@ -430,6 +430,22 @@
           </tbody>
         </table>
       </div>
+      <div id="queueSection" style="display:none;margin-top:14px;">
+        <div class="field-label" style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;">
+          <span>排队等待队列（FIFO · 前任释放自动晋升）</span>
+          <span id="queueCount" class="muted">0 条</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>顺位</th><th>ID</th><th>用户</th><th>目标资源</th><th>模式</th><th>任务</th><th>排队剩余 TTL</th><th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="queueTable"></tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
     <div class="grid-2">
@@ -497,6 +513,11 @@
           <button type="button" class="chip" onclick="setHours(8)">8h</button>
           <button type="button" class="chip" onclick="setHours(24)">24h</button>
         </div>
+
+        <label style="display:flex;align-items:center;gap:6px;font-size:13px;margin-bottom:10px;cursor:pointer;color:var(--muted);">
+          <input id="reqWaitIfBusy" type="checkbox" style="width:auto;margin:0;" />
+          <span>忙时自动排队（无空闲卡时进入 FIFO 队列，卡释放后自动晋升给我）</span>
+        </label>
 
         <div class="form-row" style="grid-template-columns: minmax(0, 1fr) auto; margin-bottom: 6px;">
           <input id="reqTask" value="train-exp" placeholder="任务名称（如 finetune-qwen）" />
@@ -931,10 +952,12 @@
         const ov = await ovRes.json();
         const nodes = ov.nodes || [];
         const leases = ov.active_leases || [];
+        const queued = ov.queued_leases || [];
         syncSelectors(nodes);
         updateSummary(nodes, leases);
         renderNodes(nodes);
         renderLeases(leases);
+        renderQueuedLeases(queued);
         await Promise.all([loadHistory(), loadFeedback()]);
         document.getElementById('lastUpdate').textContent = '更新于 ' + new Date().toLocaleTimeString();
       } catch (e) {
@@ -971,18 +994,44 @@
 
     async function loadFeedback() {
       if (!tokenEl.value.trim()) return;
-      const res = await fetch('/api/feedback?limit=50', { headers: headers() });
+      const res = await fetch('/api/feedback?limit=100', { headers: headers() });
       if (!res.ok) return;
       const data = await res.json();
       const msgs = data.messages || [];
-      document.getElementById('fbCount').textContent = `${msgs.length} 条`;
+      const roots = msgs.filter(m => !m.parent_id);
+      const repliesByParent = new Map();
+      for (const m of msgs) {
+        if (m.parent_id) {
+          if (!repliesByParent.has(m.parent_id)) repliesByParent.set(m.parent_id, []);
+          repliesByParent.get(m.parent_id).push(m);
+        }
+      }
+      document.getElementById('fbCount').textContent = `${roots.length} 条主题 · ${msgs.length - roots.length} 条回复`;
       const list = document.getElementById('fbList');
-      if (!msgs.length) {
+      if (!roots.length) {
         list.innerHTML = '<div class="muted">暂无留言，欢迎留下第一条建议</div>';
         return;
       }
-      list.innerHTML = msgs.map(m => {
+      list.innerHTML = roots.map(m => {
         const canDel = currentUser && (currentUser.is_admin || currentUser.platform_user === m.platform_user);
+        const replies = (repliesByParent.get(m.id) || []).slice().reverse();
+        const repliesHtml = replies.length ? `
+          <div style="margin-top:8px;padding-left:12px;border-left:2px solid var(--border);display:flex;flex-direction:column;gap:6px;">
+            ${replies.map(r => {
+              const canDelReply = currentUser && (currentUser.is_admin || currentUser.platform_user === r.platform_user);
+              return `
+                <div style="font-size:13px;">
+                  <div class="fb-head" style="margin-bottom:2px;">
+                    <strong>${esc(r.platform_user)}</strong>
+                    <div class="btn-row">
+                      <span class="muted">${esc(new Date(r.created_at).toLocaleString())}</span>
+                      ${canDelReply ? `<button class="ghost sm" onclick="deleteFeedback(${r.id})">删除</button>` : ''}
+                    </div>
+                  </div>
+                  <div class="fb-content">${esc(r.content)}</div>
+                </div>`;
+            }).join('')}
+          </div>` : '';
         return `
           <div class="fb-item">
             <div class="fb-head">
@@ -992,12 +1041,50 @@
               </div>
               <div class="btn-row">
                 <span class="muted">${esc(new Date(m.created_at).toLocaleString())}</span>
+                <button class="ghost sm" onclick="toggleReplyBox(${m.id})">回复</button>
                 ${canDel ? `<button class="ghost sm" onclick="deleteFeedback(${m.id})">删除</button>` : ''}
               </div>
             </div>
             <div class="fb-content">${esc(m.content)}</div>
+            ${repliesHtml}
+            <div id="replyBox-${m.id}" style="display:none;margin-top:8px;gap:6px;align-items:center;">
+              <input id="replyInput-${m.id}" type="text" placeholder="写下回复..." style="flex:1;" onkeydown="if(event.key==='Enter')submitReply(${m.id})" />
+              <button class="secondary sm" onclick="submitReply(${m.id})">发送</button>
+            </div>
           </div>`;
       }).join('');
+    }
+
+    function toggleReplyBox(parentId) {
+      const box = document.getElementById(`replyBox-${parentId}`);
+      if (!box) return;
+      const open = box.style.display === 'flex';
+      box.style.display = open ? 'none' : 'flex';
+      if (!open) {
+        const inp = document.getElementById(`replyInput-${parentId}`);
+        if (inp) inp.focus();
+      }
+    }
+
+    async function submitReply(parentId) {
+      const inp = document.getElementById(`replyInput-${parentId}`);
+      const content = inp ? inp.value.trim() : '';
+      if (!content) {
+        toast('请输入回复内容', 'err');
+        return;
+      }
+      const res = await fetch('/api/feedback', {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ parent_id: parentId, content }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast(data.error || '回复失败', 'err');
+        return;
+      }
+      toast('回复已发布', 'ok');
+      await loadFeedback();
     }
 
     async function submitFeedback() {
@@ -1121,15 +1208,61 @@
           <button class="secondary sm" onclick="adjustLease('${esc(l.lease_id)}', 1.0)" title="延长 1 小时">+1h</button>
           <button class="danger sm" onclick="releaseLease('${esc(l.lease_id)}')">释放</button>
         ` : '<span class="muted">仅本人操作</span>';
+        const extraTags = [];
+        if (l.idle_warning) {
+          extraTags.push('<span class="badge warn" title="已持卡超 30 分钟且实机显存/进程为空">疑似空转</span>');
+        }
+        if (l.contested_renew_hours && l.contested_renew_hours > 0) {
+          const reasonTip = l.renew_reason ? ` · ${esc(l.renew_reason)}` : '';
+          extraTags.push(`<span class="badge warn">排队加时 +${esc(l.contested_renew_hours)}h${reasonTip}</span>`);
+        } else if (l.renew_reason) {
+          extraTags.push(`<span class="muted">续租备注: ${esc(l.renew_reason)}</span>`);
+        }
+        const extraHtml = extraTags.length ? `<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">${extraTags.join('')}</div>` : '';
         return `
           <tr>
             <td><code>${esc(l.lease_id)}</code></td>
             <td>${esc(l.platform_user)}</td>
             <td><strong>${esc(l.node)}</strong> / ${esc(l.kind)}:[${esc(l.resource_ids.join(','))}]</td>
             <td>${modeBadge(l.share_mode, l.vram_gb)}</td>
-            <td>${esc(l.task_name)}</td>
+            <td><div>${esc(l.task_name)}</div>${extraHtml}</td>
             <td>${priorityText(l.priority)}</td>
             <td>${statusBadge(l.status, l.priority)}</td>
+            <td>
+              <div>${esc(formatRemaining(l.expires_at))}</div>
+              <div class="muted">${esc(new Date(l.expires_at).toLocaleTimeString())}</div>
+            </td>
+            <td class="btn-row">${actions}</td>
+          </tr>`;
+      }).join('');
+    }
+
+    function renderQueuedLeases(queued) {
+      const sec = document.getElementById('queueSection');
+      const tbody = document.getElementById('queueTable');
+      const countEl = document.getElementById('queueCount');
+      if (!queued || !queued.length) {
+        sec.style.display = 'none';
+        tbody.innerHTML = '';
+        return;
+      }
+      sec.style.display = 'block';
+      countEl.textContent = `${queued.length} 条`;
+      tbody.innerHTML = queued.map((l, idx) => {
+        const canAct = currentUser && (currentUser.is_admin || currentUser.platform_user === l.platform_user);
+        const targetNode = l.node ? esc(l.node) : '任意匹配节点';
+        const targetIds = (l.resource_ids && l.resource_ids.length) ? `[${esc(l.resource_ids.join(','))}]` : '自动';
+        const actions = canAct
+          ? `<button class="danger sm" onclick="releaseLease('${esc(l.lease_id)}')">取消排队</button>`
+          : '<span class="muted">仅本人操作</span>';
+        return `
+          <tr>
+            <td><strong>#${idx + 1}</strong></td>
+            <td><code>${esc(l.lease_id)}</code></td>
+            <td>${esc(l.platform_user)}</td>
+            <td><strong>${targetNode}</strong> / ${esc(l.kind)}:${targetIds}</td>
+            <td>${modeBadge(l.share_mode, l.vram_gb)}</td>
+            <td>${esc(l.task_name)}</td>
             <td>
               <div>${esc(formatRemaining(l.expires_at))}</div>
               <div class="muted">${esc(new Date(l.expires_at).toLocaleTimeString())}</div>
@@ -1158,6 +1291,7 @@
         task_name: document.getElementById('reqTask').value.trim() || 'web-job',
         preferred_node: node,
         resource_ids: ids,
+        wait_if_busy: document.getElementById('reqWaitIfBusy').checked,
       };
       const res = await fetch('/api/leases/request', {
         method: 'POST', headers: headers(), body: JSON.stringify(body)
@@ -1166,6 +1300,8 @@
       document.getElementById('reqOutput').textContent = JSON.stringify(data, null, 2);
       if (res.ok && data.granted) {
         toast(`申请成功：${data.lease.node} [${data.lease.resource_ids.join(',')}]`, 'ok');
+      } else if (res.ok && data.queued) {
+        toast(`已进入 FIFO 排队（${data.lease.lease_id}），释放后自动晋升`, 'ok');
       } else {
         toast(data.message || data.error || '申请未通过', 'err');
       }
@@ -1208,10 +1344,34 @@
       });
       const data = await res.json();
       if (!res.ok) {
+        if (deltaHours > 0 && data.error && data.error.includes('contested finishing budget is exceeded')) {
+          const reason = prompt('当前有其他同学排队，且已用完 2 小时自动收尾加时额度。\n如确需继续延长（例如实验快收敛或已与排队同学沟通），请填写简短原因后确认：');
+          if (!reason || !reason.trim()) {
+            toast('已取消超时加时', 'err');
+            return;
+          }
+          const res2 = await fetch(`/api/leases/${id}/renew`, {
+            method: 'POST',
+            headers: headers(),
+            body: JSON.stringify({ add_hours: deltaHours, reason: reason.trim(), force_contested: true })
+          });
+          const data2 = await res2.json();
+          if (!res2.ok) {
+            toast(data2.error || '超时加时失败', 'err');
+            return;
+          }
+          toast(`已人工确认延长 +${deltaHours}h（已顺延排队者等待时间）`, 'ok');
+          await refreshAll();
+          return;
+        }
         toast(data.error || '调整时长失败', 'err');
         return;
       }
-      toast(deltaHours > 0 ? `已延长 +${deltaHours}h` : `已缩短 ${deltaHours}h`, 'ok');
+      if (data.contested) {
+        toast(`已排队收尾加时 +${deltaHours}h（剩余自动额度 ${data.contested_renew_remaining_hours ?? 0}h）`, 'ok');
+      } else {
+        toast(deltaHours > 0 ? `已延长 +${deltaHours}h` : `已缩短 ${deltaHours}h`, 'ok');
+      }
       await refreshAll();
     }
 

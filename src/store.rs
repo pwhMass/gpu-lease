@@ -7,9 +7,9 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use sha2::{Digest, Sha256};
 
 use crate::model::{
-    FeedbackMessage, Lease, LeaseStatus, NodeOverview, Priority, RequestOutcome, RequestParams,
-    Resource, ResourceAvailability, ResourceStatusView, ResourceTelemetry, ShareMode,
-    SharedHolderView, UserRecord,
+    FeedbackMessage, Lease, LeaseStatus, NodeOverview, Priority, RenewOutcome, RequestOutcome,
+    RequestParams, Resource, ResourceAvailability, ResourceStatusView, ResourceTelemetry,
+    ShareMode, SharedHolderView, UserRecord,
 };
 
 const DEFAULT_WARN_SECS: i64 = 15 * 60;
@@ -22,6 +22,12 @@ pub const MAX_LEASE_TOTAL_REMAINING_SECS: i64 = 14 * 24 * 3600;
 pub const MAX_TASK_NAME_CHARS: usize = 128;
 pub const DEFAULT_QUEUE_TTL_SECS: i64 = 6 * 3600;
 pub const MAX_QUEUE_TTL_SECS: i64 = 24 * 3600;
+/// 半自觉模式：有其他用户排队等待时，当前持卡人累计最多可额外“收尾加时”的额度（2 小时）
+pub const MAX_CONTESTED_RENEW_SECS: i64 = 2 * 3600;
+pub const MAX_RENEW_REASON_CHARS: usize = 128;
+/// 活跃租约超过 30 分钟且实机显存 < 512 MiB、计算进程为 0 时标记为疑似空转
+pub const IDLE_LEASE_THRESHOLD_SECS: i64 = 30 * 60;
+pub const IDLE_VRAM_THRESHOLD_MIB: u32 = 512;
 
 pub fn hash_token(token: &str) -> String {
     let mut hasher = Sha256::new();
@@ -98,13 +104,16 @@ impl LeaseStore {
                 created_at        TEXT NOT NULL,
                 expires_at        TEXT NOT NULL,
                 grace_ends_at     TEXT NOT NULL,
-                share_mode        TEXT NOT NULL DEFAULT 'EXCLUSIVE',
-                vram_gb           INTEGER,
-                queue_params_json TEXT
+                share_mode           TEXT NOT NULL DEFAULT 'EXCLUSIVE',
+                vram_gb              INTEGER,
+                queue_params_json    TEXT,
+                contested_renew_secs INTEGER NOT NULL DEFAULT 0,
+                renew_reason         TEXT
             );
 
             CREATE TABLE IF NOT EXISTS feedback_messages (
                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                parent_id     INTEGER,
                 platform_user TEXT NOT NULL,
                 category      TEXT NOT NULL DEFAULT 'suggestion',
                 content       TEXT NOT NULL,
@@ -136,6 +145,16 @@ impl LeaseStore {
             self.conn
                 .execute("ALTER TABLE leases ADD COLUMN queue_params_json TEXT", [])?;
         }
+        if !cols.contains("contested_renew_secs") {
+            self.conn.execute(
+                "ALTER TABLE leases ADD COLUMN contested_renew_secs INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !cols.contains("renew_reason") {
+            self.conn
+                .execute("ALTER TABLE leases ADD COLUMN renew_reason TEXT", [])?;
+        }
         let mut res_stmt = self.conn.prepare("PRAGMA table_info(resources)")?;
         let res_cols: BTreeSet<String> = res_stmt
             .query_map([], |row| row.get::<_, String>(1))?
@@ -143,6 +162,16 @@ impl LeaseStore {
         if !res_cols.contains("telemetry_json") {
             self.conn
                 .execute("ALTER TABLE resources ADD COLUMN telemetry_json TEXT", [])?;
+        }
+        let mut fb_stmt = self.conn.prepare("PRAGMA table_info(feedback_messages)")?;
+        let fb_cols: BTreeSet<String> = fb_stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        if !fb_cols.contains("parent_id") {
+            self.conn.execute(
+                "ALTER TABLE feedback_messages ADD COLUMN parent_id INTEGER",
+                [],
+            )?;
         }
         Ok(())
     }
@@ -543,16 +572,25 @@ impl LeaseStore {
 
     /// 检查是否有其他用户的未过期排队请求正在等待该租约所持有的资源
     pub fn has_waiting_queue_for_lease(&self, lease: &Lease, now: DateTime<Utc>) -> Result<bool> {
+        Ok(!self.matching_waiting_queue_ids(lease, now)?.is_empty())
+    }
+
+    /// 返回正在等待该租约所持资源的竞争排队请求 ID 列表（排除同一用户与已过期队列）
+    pub fn matching_waiting_queue_ids(
+        &self,
+        lease: &Lease,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT platform_user, kind, node, resource_ids_json, expires_at, queue_params_json
+            SELECT lease_id, platform_user, kind, node, resource_ids_json, expires_at, queue_params_json
             FROM leases
             WHERE status = 'QUEUED'
             ORDER BY created_at ASC, rowid ASC
             "#,
         )?;
-        let queued_rows: Vec<(String, String, String, String, String, Option<String>)> = stmt
-            .query_map([], |r| {
+        let queued_rows: Vec<(String, String, String, String, String, String, Option<String>)> =
+            stmt.query_map([], |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
@@ -560,12 +598,13 @@ impl LeaseStore {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         if queued_rows.is_empty() {
-            return Ok(false);
+            return Ok(vec![]);
         }
 
         let node_resources: BTreeMap<String, Resource> = self
@@ -575,7 +614,8 @@ impl LeaseStore {
             .map(|r| (r.resource_id.clone(), r))
             .collect();
 
-        for (q_user, q_kind, q_node, q_rids_json, q_exp_str, q_params_json) in queued_rows {
+        let mut matched = Vec::new();
+        for (q_id, q_user, q_kind, q_node, q_rids_json, q_exp_str, q_params_json) in queued_rows {
             if q_user == lease.platform_user || q_kind != lease.kind {
                 continue;
             }
@@ -609,7 +649,7 @@ impl LeaseStore {
                         continue;
                     }
                 }
-                return Ok(true);
+                matched.push(q_id);
             } else {
                 if !q_node.is_empty() && q_node != lease.node {
                     continue;
@@ -618,10 +658,48 @@ impl LeaseStore {
                 if !q_rids.is_empty() && !q_rids.iter().any(|id| lease.resource_ids.contains(id)) {
                     continue;
                 }
-                return Ok(true);
+                matched.push(q_id);
             }
         }
-        Ok(false)
+        Ok(matched)
+    }
+
+    /// 识别长期疑似空转的活跃租约（已持续 >= 30 分钟，且实机上报 0 计算进程 & 显存 < 512 MiB）
+    pub fn find_idle_lease_ids(
+        nodes: &[NodeOverview],
+        active_leases: &[Lease],
+        now: DateTime<Utc>,
+    ) -> Vec<String> {
+        let mut res_map: BTreeMap<(&str, &str, &str), &ResourceStatusView> = BTreeMap::new();
+        for n in nodes {
+            if !n.online {
+                continue;
+            }
+            for r in &n.resources {
+                res_map.insert((n.node.as_str(), r.kind.as_str(), r.resource_id.as_str()), r);
+            }
+        }
+
+        let mut idle = Vec::new();
+        for lease in active_leases {
+            if lease.resource_ids.is_empty()
+                || (now - lease.created_at).num_seconds() < IDLE_LEASE_THRESHOLD_SECS
+            {
+                continue;
+            }
+            let all_idle = lease.resource_ids.iter().all(|rid| {
+                res_map
+                    .get(&(lease.node.as_str(), lease.kind.as_str(), rid.as_str()))
+                    .and_then(|rv| rv.telemetry.as_ref())
+                    .is_some_and(|tel| {
+                        tel.processes.is_empty() && tel.mem_used_mib < IDLE_VRAM_THRESHOLD_MIB
+                    })
+            });
+            if all_idle {
+                idle.push(lease.lease_id.clone());
+            }
+        }
+        idle
     }
 
     /// 查询租约历史（包含已释放与当前活跃记录，按创建时间倒序）
@@ -1271,6 +1349,33 @@ impl LeaseStore {
         add_secs: i64,
         now: DateTime<Utc>,
     ) -> Result<Lease> {
+        Ok(self.renew_lease_detailed(lease_id, add_secs, None, now)?.lease)
+    }
+
+    /// 续租（半自觉模式）：
+    /// - 无人排队时自由续租（受单次与总剩余上限约束）；
+    /// - 有其他用户排队时，允许最多累计 `MAX_CONTESTED_RENEW_SECS`（2 小时）收尾加时，
+    ///   并自动把竞争排队者的 `queue_ttl` 顺延同等时长；超额后拒绝并提示保存 checkpoint 释放。
+    pub fn renew_lease_detailed(
+        &self,
+        lease_id: &str,
+        add_secs: i64,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<RenewOutcome> {
+        self.renew_lease_with_options(lease_id, add_secs, reason, false, now)
+    }
+
+    /// 续租底层入口：`allow_contested_override=true` 仅限 Web 面板人类操作且必须填写 `reason`，
+    /// 允许突破 2 小时自动加时封顶并同步顺延排队者 TTL；MCP 调用固定传 `false`。
+    pub fn renew_lease_with_options(
+        &self,
+        lease_id: &str,
+        add_secs: i64,
+        reason: Option<&str>,
+        allow_contested_override: bool,
+        now: DateTime<Utc>,
+    ) -> Result<RenewOutcome> {
         let lease = self
             .get_lease(lease_id)?
             .ok_or_else(|| anyhow!("lease not found: {lease_id}"))?;
@@ -1290,19 +1395,59 @@ impl LeaseStore {
                 MAX_LEASE_DURATION_SECS / 3600
             ));
         }
-        if self.has_waiting_queue_for_lease(&lease, now)? {
-            return Err(anyhow!(
-                "cannot renew lease {}: another user is waiting in queue for this resource",
-                lease_id
-            ));
+        let cleaned_reason = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        if let Some(ref r) = cleaned_reason {
+            if r.chars().count() > MAX_RENEW_REASON_CHARS {
+                return Err(anyhow!(
+                    "renew reason exceeds maximum length of {} characters",
+                    MAX_RENEW_REASON_CHARS
+                ));
+            }
         }
+
+        let actual_add_secs = add_secs.max(60);
+        let competing_waiters = self.matching_waiting_queue_ids(&lease, now)?;
+        let is_contested = !competing_waiters.is_empty();
+
+        let (prev_contested_secs, prev_reason): (i64, Option<String>) = self.conn.query_row(
+            "SELECT contested_renew_secs, renew_reason FROM leases WHERE lease_id = ?1",
+            params![lease_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        let new_contested_secs = if is_contested {
+            let remaining = (MAX_CONTESTED_RENEW_SECS - prev_contested_secs).max(0);
+            if remaining == 0 || actual_add_secs > remaining {
+                if allow_contested_override {
+                    if cleaned_reason.is_none() {
+                        return Err(anyhow!(
+                            "human override beyond 2h contested budget requires a non-empty reason"
+                        ));
+                    }
+                } else {
+                    return Err(anyhow!(
+                        "cannot renew lease {}: another user is waiting in queue and contested finishing budget is exceeded (used {:.2}h / {:.2}h max, remaining {:.2}h); save checkpoint and call resource_release, or ask the human owner to extend via Web UI with a reason",
+                        lease_id,
+                        prev_contested_secs as f64 / 3600.0,
+                        MAX_CONTESTED_RENEW_SECS as f64 / 3600.0,
+                        remaining as f64 / 3600.0,
+                    ));
+                }
+            }
+            prev_contested_secs + actual_add_secs
+        } else {
+            prev_contested_secs
+        };
 
         let base = if lease.expires_at > now {
             lease.expires_at
         } else {
             now
         };
-        let add_duration = Duration::try_seconds(add_secs.max(60))
+        let add_duration = Duration::try_seconds(actual_add_secs)
             .ok_or_else(|| anyhow!("renewal duration is out of range"))?;
         let new_expires = base
             .checked_add_signed(add_duration)
@@ -1318,12 +1463,68 @@ impl LeaseStore {
             .checked_add_signed(lease.grace_ends_at - lease.expires_at)
             .ok_or_else(|| anyhow!("renewed lease grace deadline overflows timestamp range"))?;
 
+        let stored_reason = cleaned_reason.or(prev_reason);
         self.conn.execute(
-            "UPDATE leases SET status = 'ACTIVE', expires_at = ?2, grace_ends_at = ?3 WHERE lease_id = ?1",
-            params![lease_id, new_expires.to_rfc3339(), new_grace.to_rfc3339()],
+            "UPDATE leases SET status = 'ACTIVE', expires_at = ?2, grace_ends_at = ?3, contested_renew_secs = ?4, renew_reason = ?5 WHERE lease_id = ?1",
+            params![
+                lease_id,
+                new_expires.to_rfc3339(),
+                new_grace.to_rfc3339(),
+                new_contested_secs,
+                stored_reason,
+            ],
         )?;
-        self.get_lease(lease_id)?
-            .ok_or_else(|| anyhow!("lease vanished after renew"))
+
+        // 有竞争排队时，自动把受影响排队者的 queue_ttl 顺延同等时长，避免排队者先超时出队
+        let mut extended_count = 0usize;
+        if is_contested {
+            let max_waiter_exp =
+                now + Duration::seconds(MAX_QUEUE_TTL_SECS + MAX_CONTESTED_RENEW_SECS);
+            for waiter_id in &competing_waiters {
+                if let Some(waiter) = self.get_lease(waiter_id)? {
+                    let shifted = waiter
+                        .expires_at
+                        .checked_add_signed(add_duration)
+                        .unwrap_or(max_waiter_exp)
+                        .min(max_waiter_exp);
+                    if shifted > waiter.expires_at {
+                        self.conn.execute(
+                            "UPDATE leases SET expires_at = ?2, grace_ends_at = ?2 WHERE lease_id = ?1 AND status = 'QUEUED'",
+                            params![waiter_id, shifted.to_rfc3339()],
+                        )?;
+                        extended_count += 1;
+                    }
+                }
+            }
+        }
+
+        let updated = self
+            .get_lease(lease_id)?
+            .ok_or_else(|| anyhow!("lease vanished after renew"))?;
+
+        let remaining_budget_hours =
+            ((MAX_CONTESTED_RENEW_SECS - new_contested_secs).max(0) as f64) / 3600.0;
+        let used_budget_hours = (new_contested_secs as f64) / 3600.0;
+        let next_actions = if is_contested {
+            vec![format!(
+                "{} waiting user(s) had their queue TTL auto-extended; {:.2}h contested finishing budget remaining — please call resource_release(lease_id='{}') as soon as your job finishes",
+                competing_waiters.len(),
+                remaining_budget_hours,
+                lease_id,
+            )]
+        } else {
+            vec![]
+        };
+
+        Ok(RenewOutcome {
+            lease: updated,
+            contested: is_contested,
+            contested_renew_used_hours: is_contested.then_some(used_budget_hours),
+            contested_renew_remaining_hours: is_contested.then_some(remaining_budget_hours),
+            extended_waiters: is_contested.then_some(extended_count),
+            renew_reason: stored_reason,
+            next_actions,
+        })
     }
 
     /// 调整租约时长：delta_secs >= 0 等价于续约，delta_secs < 0 则缩短到期时间（至少保留 60 秒）
@@ -1333,8 +1534,20 @@ impl LeaseStore {
         delta_secs: i64,
         now: DateTime<Utc>,
     ) -> Result<Lease> {
+        Ok(self
+            .adjust_lease_duration_detailed(lease_id, delta_secs, None, now)?
+            .lease)
+    }
+
+    pub fn adjust_lease_duration_detailed(
+        &self,
+        lease_id: &str,
+        delta_secs: i64,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<RenewOutcome> {
         if delta_secs >= 0 {
-            return self.renew_lease(lease_id, delta_secs, now);
+            return self.renew_lease_detailed(lease_id, delta_secs, reason, now);
         }
         let lease = self
             .get_lease(lease_id)?
@@ -1382,8 +1595,43 @@ impl LeaseStore {
                 new_grace.to_rfc3339()
             ],
         )?;
-        self.get_lease(lease_id)?
-            .ok_or_else(|| anyhow!("lease vanished after adjust"))
+        let updated = self
+            .get_lease(lease_id)?
+            .ok_or_else(|| anyhow!("lease vanished after adjust"))?;
+        Ok(RenewOutcome {
+            lease: updated,
+            contested: false,
+            contested_renew_used_hours: None,
+            contested_renew_remaining_hours: None,
+            extended_waiters: None,
+            renew_reason: None,
+            next_actions: vec![],
+        })
+    }
+
+    /// 查询活跃租约中曾使用过“排队加时”或填写过续租原因的元数据，供总览与面板精简展示
+    pub fn list_contested_renew_meta(&self) -> Result<BTreeMap<String, (i64, Option<String>)>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT lease_id, contested_renew_secs, renew_reason
+            FROM leases
+            WHERE status NOT IN ('RELEASED', 'QUEUED')
+              AND (contested_renew_secs > 0 OR renew_reason IS NOT NULL)
+            "#,
+        )?;
+        let mut out = BTreeMap::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, secs, reason) = row?;
+            out.insert(id, (secs, reason));
+        }
+        Ok(out)
     }
 
     pub fn add_feedback(
@@ -1393,6 +1641,17 @@ impl LeaseStore {
         content: &str,
         now: DateTime<Utc>,
     ) -> Result<FeedbackMessage> {
+        self.add_feedback_with_parent(platform_user, category, content, None, now)
+    }
+
+    pub fn add_feedback_with_parent(
+        &self,
+        platform_user: &str,
+        category: &str,
+        content: &str,
+        parent_id: Option<i64>,
+        now: DateTime<Utc>,
+    ) -> Result<FeedbackMessage> {
         let trimmed = content.trim();
         if trimmed.is_empty() {
             return Err(anyhow!("feedback content cannot be empty"));
@@ -1400,18 +1659,40 @@ impl LeaseStore {
         if trimmed.chars().count() > 1000 {
             return Err(anyhow!("feedback content exceeds 1000 characters"));
         }
-        let norm_cat = match category.trim().to_ascii_lowercase().as_str() {
-            "bug" | "issue" => "bug",
-            "feature" | "request" => "feature",
-            _ => "suggestion",
+        let resolved_parent = if let Some(pid) = parent_id {
+            let parent_row: Option<Option<i64>> = self
+                .conn
+                .query_row(
+                    "SELECT parent_id FROM feedback_messages WHERE id = ?1",
+                    params![pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(grandparent) = parent_row else {
+                return Err(anyhow!("parent feedback message not found: {pid}"));
+            };
+            // 单层回复：若回复的是一条子回复，自动归属到其主贴
+            Some(grandparent.unwrap_or(pid))
+        } else {
+            None
+        };
+        let norm_cat = if resolved_parent.is_some() {
+            "reply"
+        } else {
+            match category.trim().to_ascii_lowercase().as_str() {
+                "bug" | "issue" => "bug",
+                "feature" | "request" => "feature",
+                _ => "suggestion",
+            }
         };
         self.conn.execute(
-            "INSERT INTO feedback_messages (platform_user, category, content, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![platform_user, norm_cat, trimmed, now.to_rfc3339()],
+            "INSERT INTO feedback_messages (parent_id, platform_user, category, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![resolved_parent, platform_user, norm_cat, trimmed, now.to_rfc3339()],
         )?;
         let id = self.conn.last_insert_rowid();
         Ok(FeedbackMessage {
             id,
+            parent_id: resolved_parent,
             platform_user: platform_user.to_string(),
             category: norm_cat.to_string(),
             content: trimmed.to_string(),
@@ -1422,21 +1703,22 @@ impl LeaseStore {
     pub fn list_feedback(&self, limit: usize) -> Result<Vec<FeedbackMessage>> {
         let capped = limit.clamp(1, 200) as i64;
         let mut stmt = self.conn.prepare(
-            "SELECT id, platform_user, category, content, created_at
+            "SELECT id, parent_id, platform_user, category, content, created_at
              FROM feedback_messages
              ORDER BY id DESC
              LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![capped], |r| {
-            let created_raw: String = r.get(4)?;
+            let created_raw: String = r.get(5)?;
             let created_at = DateTime::parse_from_rfc3339(&created_raw)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
             Ok(FeedbackMessage {
                 id: r.get(0)?,
-                platform_user: r.get(1)?,
-                category: r.get(2)?,
-                content: r.get(3)?,
+                parent_id: r.get(1)?,
+                platform_user: r.get(2)?,
+                category: r.get(3)?,
+                content: r.get(4)?,
                 created_at,
             })
         })?;
@@ -1464,9 +1746,10 @@ impl LeaseStore {
         if owner != requester && !is_admin {
             return Err(anyhow!("forbidden: not feedback author"));
         }
-        let changed = self
-            .conn
-            .execute("DELETE FROM feedback_messages WHERE id = ?1", params![id])?;
+        let changed = self.conn.execute(
+            "DELETE FROM feedback_messages WHERE id = ?1 OR parent_id = ?1",
+            params![id],
+        )?;
         Ok(changed > 0)
     }
 

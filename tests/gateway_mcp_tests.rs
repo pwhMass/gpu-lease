@@ -128,6 +128,8 @@ async fn initializes_accepts_notification_and_answers_ping() {
         .expect("initialize should return MCP server instructions");
     assert!(instructions.contains("resource_overview"));
     assert!(instructions.contains("resource_request"));
+    assert!(instructions.contains("defaults to `\"exclusive\"`"));
+    assert!(instructions.contains("gpu-lease-wait"));
     assert!(instructions.contains("wait_if_busy"));
     assert!(instructions.contains("resource_release"));
     let initialized = send(
@@ -419,8 +421,46 @@ async fn mcp_wait_queue_blocks_renewal_promotes_fifo_and_supports_cancel() {
     let ov = call(&app, BOB, "resource_overview", json!({"kind":"gpu"})).await;
     assert_eq!(ov["queued_leases"].as_array().unwrap().len(), 1);
     assert_eq!(ov["queued_leases"][0]["lease_id"], b_id);
+    let waiter_exp_before = ov["queued_leases"][0]["expires_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-    // Alice's renewal is blocked while Bob is waiting in queue
+    // Semi-voluntary contested renewal: Alice can extend up to 2h total with optional reason,
+    // and Bob's queue TTL is auto-extended by the same duration.
+    let contested_ok = call(
+        &app,
+        ALICE,
+        "resource_renew",
+        json!({"lease_id":a_id,"add_hours":1.5,"reason":"final eval ~60m"}),
+    )
+    .await;
+    assert_eq!(contested_ok["lease_id"], a_id);
+    assert_eq!(contested_ok["contested"], true);
+    assert_eq!(contested_ok["contested_renew_used_hours"], 1.5);
+    assert_eq!(contested_ok["contested_renew_remaining_hours"], 0.5);
+    assert_eq!(contested_ok["extended_waiters"], 1);
+    assert_eq!(contested_ok["renew_reason"], "final eval ~60m");
+
+    let ov_after_extend = call(&app, BOB, "resource_overview", json!({"kind":"gpu"})).await;
+    let waiter_exp_after = ov_after_extend["queued_leases"][0]["expires_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        waiter_exp_after > waiter_exp_before,
+        "waiter queue_ttl should auto-extend when holder uses contested finishing extension"
+    );
+    assert_eq!(
+        ov_after_extend["active_leases"][0]["contested_renew_hours"],
+        1.5
+    );
+    assert_eq!(
+        ov_after_extend["active_leases"][0]["renew_reason"],
+        "final eval ~60m"
+    );
+
+    // Exceeding the 2h contested budget on MCP is rejected (must release or let human override on Web UI)
     let blocked_renew = call(
         &app,
         ALICE,
@@ -433,6 +473,10 @@ async fn mcp_wait_queue_blocks_renewal_promotes_fifo_and_supports_cancel() {
         .as_str()
         .unwrap()
         .contains("waiting in queue"));
+    assert!(blocked_renew["error"]
+        .as_str()
+        .unwrap()
+        .contains("Web UI"));
 
     // Alice releases -> Bob is automatically promoted to ACTIVE
     let rel = call(&app, ALICE, "resource_release", json!({"lease_id":a_id})).await;

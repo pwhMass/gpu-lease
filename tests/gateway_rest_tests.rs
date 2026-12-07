@@ -602,7 +602,30 @@ async fn feedback_board_supports_create_list_and_author_or_admin_delete() {
         .unwrap();
     assert_eq!(del_self.status(), StatusCode::OK);
 
-    // admin 删除 bob 的留言 -> 200
+    // alice 回复 bob 的留言 m2_id -> 201
+    let r1 = post(
+        &app,
+        "/api/feedback",
+        ALICE,
+        json!({"parent_id": m2_id, "content": "支持，排队功能目前已经够用了"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(r1["parent_id"], m2_id);
+    assert_eq!(r1["category"], "reply");
+
+    // 回复不存在的 parent_id -> 400
+    let bad_parent = post(
+        &app,
+        "/api/feedback",
+        BOB,
+        json!({"parent_id": 999999, "content": "不存在的主贴"}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(bad_parent["error"].as_str().unwrap().contains("not found"));
+
+    // admin 删除 bob 的留言 m2_id -> 200，并级联删除子回复
     let del_admin = app
         .clone()
         .oneshot(
@@ -616,4 +639,90 @@ async fn feedback_board_supports_create_list_and_author_or_admin_delete() {
         .await
         .unwrap();
     assert_eq!(del_admin.status(), StatusCode::OK);
+    let after_del = get(&app, "/api/feedback?limit=50", ALICE).await;
+    assert!(after_del["messages"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn human_contested_override_requires_reason_and_extends_waiter_ttl() {
+    let st = store();
+    let now = Utc::now();
+    st.record_node_heartbeat("alpha", now).unwrap();
+    seed(&st, "alpha", "gpu", "0", "sw0");
+    let app = build_router(AppState::new(st));
+
+    let a = post(
+        &app,
+        "/api/leases/request",
+        ALICE,
+        json!({"preferred_node":"alpha","resource_ids":["0"],"hours":2.0}),
+        StatusCode::OK,
+    )
+    .await;
+    let a_id = a["lease"]["lease_id"].as_str().unwrap();
+
+    // Bob queues behind Alice
+    let b = post(
+        &app,
+        "/api/leases/request",
+        BOB,
+        json!({"preferred_node":"alpha","resource_ids":["0"],"wait_if_busy":true,"queue_ttl_hours":4.0}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(b["queued"], true);
+
+    // Alice uses full 2h automatic contested finishing budget
+    let ok = post(
+        &app,
+        &format!("/api/leases/{a_id}/renew"),
+        ALICE,
+        json!({"add_hours": 2.0}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(ok["contested"], true);
+    assert_eq!(ok["contested_renew_remaining_hours"], 0.0);
+
+    // Without force_contested -> 400
+    let blocked = post(
+        &app,
+        &format!("/api/leases/{a_id}/renew"),
+        ALICE,
+        json!({"add_hours": 1.0}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(blocked["error"]
+        .as_str()
+        .unwrap()
+        .contains("contested finishing budget is exceeded"));
+
+    // force_contested without reason -> 400
+    let missing_reason = post(
+        &app,
+        &format!("/api/leases/{a_id}/renew"),
+        ALICE,
+        json!({"add_hours": 1.0, "force_contested": true, "reason": "   "}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(missing_reason["error"]
+        .as_str()
+        .unwrap()
+        .contains("requires a non-empty reason"));
+
+    // force_contested with human reason -> 200 & waiter extended
+    let overridden = post(
+        &app,
+        &format!("/api/leases/{a_id}/renew"),
+        ALICE,
+        json!({"add_hours": 1.0, "force_contested": true, "reason": "agreed with Bob, 95% done"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(overridden["contested"], true);
+    assert_eq!(overridden["contested_renew_used_hours"], 3.0);
+    assert_eq!(overridden["extended_waiters"], 1);
+    assert_eq!(overridden["renew_reason"], "agreed with Bob, 95% done");
 }

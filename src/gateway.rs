@@ -245,13 +245,47 @@ async fn api_overview(
         .unwrap_or_default();
     let leases = store.list_active_leases().unwrap_or_default();
     let queued_leases = store.list_queued_leases().unwrap_or_default();
+    let idle_lease_ids = LeaseStore::find_idle_lease_ids(&nodes, &leases, now);
+    let contested_meta = store.list_contested_renew_meta().unwrap_or_default();
+    let enriched_leases = enrich_active_leases(&leases, &idle_lease_ids, &contested_meta);
     Json(json!({
         "nodes": nodes,
         "resources": resources,
-        "active_leases": leases,
+        "active_leases": enriched_leases,
         "queued_leases": queued_leases,
+        "idle_lease_ids": idle_lease_ids,
     }))
     .into_response()
+}
+
+fn enrich_active_leases(
+    leases: &[crate::model::Lease],
+    idle_lease_ids: &[String],
+    contested_meta: &BTreeMap<String, (i64, Option<String>)>,
+) -> Vec<Value> {
+    leases
+        .iter()
+        .map(|l| {
+            let mut val = serde_json::to_value(l).unwrap_or(Value::Null);
+            if let Some(obj) = val.as_object_mut() {
+                if let Some((secs, reason)) = contested_meta.get(&l.lease_id) {
+                    if *secs > 0 {
+                        obj.insert(
+                            "contested_renew_hours".into(),
+                            json!(((*secs as f64) / 3600.0 * 100.0).round() / 100.0),
+                        );
+                    }
+                    if let Some(r) = reason {
+                        obj.insert("renew_reason".into(), json!(r));
+                    }
+                }
+                if idle_lease_ids.iter().any(|id| id == &l.lease_id) {
+                    obj.insert("idle_warning".into(), json!(true));
+                }
+            }
+            val
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -465,6 +499,11 @@ async fn api_request_lease(
 struct ApiRenewBody {
     #[serde(default = "default_add_hours")]
     add_hours: f64,
+    #[serde(default)]
+    reason: Option<String>,
+    /// 仅限 Web 面板人类操作（MCP 不暴露）：超过 2h 排队收尾封顶时需配合必填 reason 手动确认
+    #[serde(default)]
+    force_contested: bool,
 }
 fn default_add_hours() -> f64 {
     1.0
@@ -496,12 +535,18 @@ async fn api_renew_lease(
     }
     let delta_secs = (body.add_hours * 3600.0).round() as i64;
     let res = if body.add_hours < 0.0 {
-        store.adjust_lease_duration(&id, delta_secs, Utc::now())
+        store.adjust_lease_duration_detailed(&id, delta_secs, body.reason.as_deref(), Utc::now())
     } else {
-        store.renew_lease(&id, delta_secs, Utc::now())
+        store.renew_lease_with_options(
+            &id,
+            delta_secs,
+            body.reason.as_deref(),
+            body.force_contested,
+            Utc::now(),
+        )
     };
     match res {
-        Ok(lease) => Json(lease).into_response(),
+        Ok(outcome) => Json(outcome).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
@@ -516,6 +561,8 @@ struct FeedbackCreateBody {
     #[serde(default = "default_feedback_category")]
     category: String,
     content: String,
+    #[serde(default)]
+    parent_id: Option<i64>,
 }
 
 fn default_feedback_category() -> String {
@@ -551,7 +598,13 @@ async fn api_add_feedback(
         Err(r) => return r,
     };
     let store = state.store.lock().expect("lock store");
-    match store.add_feedback(&user.platform_user, &body.category, &body.content, Utc::now()) {
+    match store.add_feedback_with_parent(
+        &user.platform_user,
+        &body.category,
+        &body.content,
+        body.parent_id,
+        Utc::now(),
+    ) {
         Ok(msg) => (StatusCode::CREATED, Json(msg)).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
     }
@@ -691,10 +744,10 @@ fn is_valid_jsonrpc_id(id: &Value) -> bool {
 const MCP_SERVER_INSTRUCTIONS: &str = "\
 Lab GPU & resource lease scheduler (gpu-lease). Follow this workflow:
 1. Inspect first: call `resource_overview` before requesting to check nodes, GPU models (`labels.model`), VRAM, utilization, `UNREGISTERED_BUSY` warnings, `active_leases`, and `queued_leases`. Avoid GPUs marked `UNREGISTERED_BUSY`.
-2. Request before use: call `resource_request` before running any GPU job. Use `share_mode=\"shared\"` with `vram_gb` for light debugging or small inference, and `exclusive` for training/benchmarks. Use `priority=\"normal\"` for regular jobs or `\"spot\"` for preemptible idle jobs. Pass a stable `idempotency_key` when retrying.
+2. Request before use: call `resource_request` before running any GPU job. `share_mode` defaults to `\"exclusive\"` (whole-GPU ownership — just omit `share_mode` for normal use); only pass optional `share_mode=\"shared\"` with `vram_gb` when explicitly co-sharing a GPU for light debugging or small inference. Use `priority=\"normal\"` for regular jobs or `\"spot\"` for preemptible idle jobs. Pass a stable `idempotency_key` when retrying.
 3. Targeting: filter by GPU model with `label_selector` (e.g. `{\"model\": \"RTX PRO 6000\"}`) or pin exact GPUs with `preferred_node` + `resource_ids`.
-4. Wait queue: if matching GPUs are busy, set `wait_if_busy=true` (optional `queue_ttl_hours`, default 6h, max 24h) to enter the FIFO queue. A queued response returns `granted=false` with `queued=true` (`lease.status=\"QUEUED\"`), so check `queued` or `lease.status` rather than only `granted`. Waiting blocks another user's holder renewals (same-user queuing does not self-block) and auto-promotes on release; check status via `resource_overview` or cancel via `resource_release(lease_id)`.
-5. Lifecycle: extend active leases before expiry with `resource_renew` (rejected if another user is waiting in queue), and always call `resource_release(lease_id)` immediately when done.";
+4. Wait queue: if matching GPUs are busy, set `wait_if_busy=true` (optional `queue_ttl_hours`, default 6h, max 24h, auto-cleans abandoned queues) to enter the FIFO queue. A queued response returns `granted=false` with `queued=true` (`lease.status=\"QUEUED\"`), so check `queued` or `lease.status` rather than only `granted`. Waiting caps another user's holder renewals to a 2h finishing budget (auto-extending waiters' queue TTL when used) and auto-promotes on release; check status via `resource_overview` or cancel via `resource_release(lease_id)`.
+5. Background watcher (`gpu-lease-wait`) & lifecycle: when running on the GPU node where `/run/gpu-leases/$USER.json` is maintained (enforce mode), you can run `gpu-lease-wait --lease-file \"/run/gpu-leases/${USER}.json\" --lease-id \"<lease_id>\"` as a background shell command instead of polling — it blocks until `EXPIRING_SOON`, `GRACE_PERIOD`, `PREEMPTED`, or `RELEASED`, then prints actionable JSON (`can_renew`, `remaining_seconds`, `next_actions`) and exits. Extend active leases before expiry with `resource_renew` (free when nobody is waiting; up to 2h cumulative finishing extension with optional `reason` when another user is queued), and always call `resource_release(lease_id)` immediately when done (remote MCP users or audit-mode nodes can manage renewals/releases directly via MCP tools).";
 
 async fn mcp_handler(
     State(state): State<AppState>,
@@ -814,7 +867,7 @@ async fn mcp_handler(
                             "count": { "type": "integer", "default": 1, "minimum": 1, "description": "Number of GPUs/resources to request (default 1)" },
                             "hours": { "type": "number", "default": 2.0, "description": "Lease duration in hours (default 2.0, max 168h per request; cumulative remaining duration capped at 336h with renewals)" },
                             "priority": { "type": "string", "enum": ["normal", "spot"], "default": "normal", "description": "'normal' for regular usage, 'spot' for preemptible idle workloads" },
-                            "share_mode": { "type": "string", "enum": ["exclusive", "shared"], "default": "exclusive", "description": "Use 'exclusive' for whole GPU ownership or 'shared' to co-share a GPU within VRAM budget & slot cap" },
+                            "share_mode": { "type": "string", "enum": ["exclusive", "shared"], "default": "exclusive", "description": "Default 'exclusive' (whole GPU ownership, omit for normal use); optional 'shared' to co-share a GPU within VRAM budget & slot cap" },
                             "vram_gb": { "type": "integer", "minimum": 0, "description": "Optional estimated VRAM budget as an integer in GB when share_mode is 'shared' (note: resource_overview labels.vram_gb is a string label, pass an integer here)" },
                             "task_name": { "type": "string", "description": "Short human-readable job label (max 128 chars)" },
                             "idempotency_key": { "type": "string", "description": "Optional stable client key to safely retry without creating duplicate leases" },
@@ -847,7 +900,7 @@ async fn mcp_handler(
                 },
                 {
                     "name": "resource_renew",
-                    "description": "Renew an existing active or expiring lease (rejected if another user is waiting in queue; same-user queuing does not block renewal).",
+                    "description": "Renew an existing active or expiring lease. Free when no other user is waiting; when another user is queued, allows up to 2h cumulative finishing extension (auto-extending waiters' queue TTL) with optional `reason`.",
                     "annotations": {
                         "readOnlyHint": false,
                         "destructiveHint": false,
@@ -858,7 +911,8 @@ async fn mcp_handler(
                         "type": "object",
                         "properties": {
                             "lease_id": { "type": "string", "description": "Target active lease ID to extend" },
-                            "add_hours": { "type": "number", "default": 1.0, "description": "Hours to add per call in (0, 168]; total remaining lease duration after renewal is capped at 336h" }
+                            "add_hours": { "type": "number", "default": 1.0, "description": "Hours to add per call in (0, 168]; capped at 2h total while another user is waiting in queue" },
+                            "reason": { "type": "string", "description": "Optional short note shown in overview/UI (e.g. 'final eval ~40min', max 128 chars)" }
                         },
                         "required": ["lease_id"]
                     }
@@ -906,6 +960,8 @@ struct McpRenewArgs {
     lease_id: String,
     #[serde(default = "default_add_hours")]
     add_hours: f64,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -959,7 +1015,18 @@ fn handle_mcp_tool_call(
             let queued = store
                 .list_queued_leases()
                 .map_err(|e| json!({"code": -32603, "message": format!("queued leases query failed: {e}")}))?;
-            json!({ "nodes": nodes, "active_leases": leases, "queued_leases": queued })
+            let idle_lease_ids = LeaseStore::find_idle_lease_ids(&nodes, &leases, now);
+            let contested_meta = store.list_contested_renew_meta().unwrap_or_default();
+            let enriched_leases = enrich_active_leases(&leases, &idle_lease_ids, &contested_meta);
+            let mut out = json!({
+                "nodes": nodes,
+                "active_leases": enriched_leases,
+                "queued_leases": queued,
+            });
+            if !idle_lease_ids.is_empty() {
+                out["idle_lease_ids"] = json!(idle_lease_ids);
+            }
+            out
         }
         "resource_request" => {
             let body: ApiRequestBody = parse_mcp_arguments(args)?;
@@ -1030,8 +1097,13 @@ fn handle_mcp_tool_call(
             }
             let store = state.store.lock().expect("lock store");
             check_mcp_lease_owner(&store, user, &args.lease_id)?;
-            match store.renew_lease(&args.lease_id, (args.add_hours * 3600.0).round() as i64, Utc::now()) {
-                Ok(lease) => serde_json::to_value(lease).unwrap_or(Value::Null),
+            match store.renew_lease_detailed(
+                &args.lease_id,
+                (args.add_hours * 3600.0).round() as i64,
+                args.reason.as_deref(),
+                Utc::now(),
+            ) {
+                Ok(outcome) => serde_json::to_value(outcome).unwrap_or(Value::Null),
                 Err(e) => json!({"renewed": false, "error": e.to_string()}),
             }
         }

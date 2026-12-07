@@ -286,6 +286,25 @@ pub struct RequestOutcome {
     pub next_actions: Vec<String>,
 }
 
+/// 续租响应：兼容平铺的 Lease 字段，并在有竞争排队时附带简洁的半自觉加时预算与顺延信息
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenewOutcome {
+    #[serde(flatten)]
+    pub lease: Lease,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub contested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contested_renew_used_hours: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contested_renew_remaining_hours: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended_waiters: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renew_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_actions: Vec<String>,
+}
+
 /// 节点上报的单张卡实机只读观测（显存占用、GPU 利用率与计算进程）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceProcessView {
@@ -389,6 +408,8 @@ pub struct NodeOverview {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedbackMessage {
     pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<i64>,
     pub platform_user: String,
     pub category: String,
     pub content: String,
