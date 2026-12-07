@@ -268,6 +268,57 @@ async fn api_overview(
     .into_response()
 }
 
+fn enrich_wake_hint(
+    val: &mut Value,
+    lease: &crate::model::Lease,
+    now: chrono::DateTime<Utc>,
+    earliest_blocker_exp: Option<chrono::DateTime<Utc>>,
+) {
+    let wake_at = match lease.status {
+        LeaseStatus::Active | LeaseStatus::ExpiringSoon => {
+            let lead = chrono::Duration::seconds(600);
+            if lease.expires_at - now > lead {
+                lease.expires_at - lead
+            } else {
+                lease.expires_at
+            }
+        }
+        LeaseStatus::Queued => {
+            let default_check = now + chrono::Duration::seconds(300);
+            let max_check = now + chrono::Duration::seconds(900);
+            let target = match earliest_blocker_exp {
+                Some(exp) if exp > now + chrono::Duration::seconds(60) => exp.min(max_check),
+                _ => default_check,
+            };
+            target.min(lease.expires_at)
+        }
+        _ => return,
+    };
+    let after_secs = (wake_at - now).num_seconds().max(0);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("recommended_wake_at".into(), json!(wake_at.to_rfc3339()));
+        obj.insert("recommended_wake_after_seconds".into(), json!(after_secs));
+    }
+}
+
+fn find_earliest_blocker_expiry(
+    store: &LeaseStore,
+    queued: &crate::model::Lease,
+    now: chrono::DateTime<Utc>,
+) -> Option<chrono::DateTime<Utc>> {
+    store
+        .list_active_leases()
+        .ok()?
+        .into_iter()
+        .filter(|l| {
+            l.kind == queued.kind
+                && l.expires_at > now
+                && (queued.node.is_empty() || l.node == queued.node)
+        })
+        .map(|l| l.expires_at)
+        .min()
+}
+
 fn enrich_active_leases(
     leases: &[crate::model::Lease],
     idle_lease_ids: &[String],
@@ -480,6 +531,7 @@ async fn api_request_lease(
     };
     let count = body.resolved_count();
     let mut store = state.store.lock().expect("lock store");
+    let now = Utc::now();
     let res = store.request_lease(
         &RequestParams {
             platform_user: user.platform_user,
@@ -497,14 +549,23 @@ async fn api_request_lease(
             wait_if_busy: body.wait_if_busy,
             queue_ttl_secs,
         },
-        Utc::now(),
+        now,
     );
     match res {
         Ok(outcome) => {
             if outcome.granted || outcome.queued || !outcome.preempted_lease_ids.is_empty() {
                 state.notify_lease_change();
             }
-            Json(outcome).into_response()
+            let mut val = serde_json::to_value(&outcome).unwrap_or(Value::Null);
+            if let Some(lease) = outcome.lease.as_ref() {
+                let blocker = if lease.status == LeaseStatus::Queued {
+                    find_earliest_blocker_expiry(&store, lease, now)
+                } else {
+                    None
+                };
+                enrich_wake_hint(&mut val, lease, now, blocker);
+            }
+            Json(val).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
     }
@@ -549,21 +610,24 @@ async fn api_renew_lease(
             .into_response();
     }
     let delta_secs = (body.add_hours * 3600.0).round() as i64;
+    let now = Utc::now();
     let res = if body.add_hours < 0.0 {
-        store.adjust_lease_duration_detailed(&id, delta_secs, body.reason.as_deref(), Utc::now())
+        store.adjust_lease_duration_detailed(&id, delta_secs, body.reason.as_deref(), now)
     } else {
         store.renew_lease_with_options(
             &id,
             delta_secs,
             body.reason.as_deref(),
             body.force_contested,
-            Utc::now(),
+            now,
         )
     };
     match res {
         Ok(outcome) => {
             state.notify_lease_change();
-            Json(outcome).into_response()
+            let mut val = serde_json::to_value(&outcome).unwrap_or(Value::Null);
+            enrich_wake_hint(&mut val, &outcome.lease, now, None);
+            Json(val).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
     }
@@ -861,7 +925,7 @@ Lab GPU & resource lease scheduler (gpu-lease). Follow this workflow:
 2. Request before use: call `resource_request` before running any GPU job. `share_mode` defaults to `\"exclusive\"` (whole-GPU ownership — just omit `share_mode` for normal use); only pass optional `share_mode=\"shared\"` with `vram_gb` when explicitly co-sharing a GPU for light debugging or small inference. Use `priority=\"normal\"` for regular jobs or `\"spot\"` for preemptible idle jobs. Pass a stable `idempotency_key` when retrying.
 3. Targeting: filter by GPU model with `label_selector` (e.g. `{\"model\": \"RTX PRO 6000\"}`) or pin exact GPUs with `preferred_node` + `resource_ids`.
 4. Wait queue: if matching GPUs are busy, set `wait_if_busy=true` (optional `queue_ttl_hours`, default 6h, max 24h, auto-cleans abandoned queues) to enter the FIFO queue. A queued response returns `granted=false` with `queued=true` (`lease.status=\"QUEUED\"`), so check `queued` or `lease.status` rather than only `granted`. Waiting caps another user's holder renewals to a 2h finishing budget (auto-extending waiters' queue TTL when used) and auto-promotes on release; check status via `resource_overview` or cancel via `resource_release(lease_id)`.
-5. Background watcher (`gpu-lease-wait`) & lifecycle: instead of polling, run `gpu-lease-wait` as a background shell command — on a GPU node (both `audit` and `enforce` modes) use `gpu-lease-wait --lease-file \"/run/gpu-leases/${USER}.json\" --lease-id \"<lease_id>\"`, or from a remote host use HTTP long-polling `gpu-lease-wait --server \"<SERVER_URL>\" --token-file \"<TOKEN_FILE>\" --lease-id \"<lease_id>\"` (also supports `GPU_LEASE_SERVER` / `GPU_LEASE_TOKEN` env vars). It blocks silently until `EXPIRING_SOON`, `GRACE_PERIOD`, `PREEMPTED`, `RELEASED` (or until a `QUEUED` lease promotes to `ACTIVE`), then prints actionable JSON (`can_renew`, `remaining_seconds`, `next_actions`) and exits. Extend active leases before expiry with `resource_renew` (free when nobody is waiting; up to 2h cumulative finishing extension with optional `reason` when another user is queued), and always call `resource_release(lease_id)` immediately when done.";
+5. Lifecycle & wake-up (no extra local binary needed): `resource_request` and `resource_renew` return `recommended_wake_at` and `recommended_wake_after_seconds` (10 min before expiry for active leases, or next check point for queued requests). For long leases or queued waits, schedule a one-shot wake-up with your host's timer/scheduler at `recommended_wake_at` instead of polling or installing local tools; on wake-up, check `resource_overview`, then either `resource_renew` (free when nobody is waiting; up to 2h cumulative finishing extension with optional `reason` when another user is queued) or stop your workload and call `resource_release(lease_id)` immediately when done. (On GPU nodes with `/run/gpu-leases/$USER.json`, optional `gpu-lease-wait` is also available for local scripts.)";
 
 async fn mcp_handler(
     State(state): State<AppState>,
@@ -1164,6 +1228,7 @@ fn handle_mcp_tool_call(
                 .map_err(|msg| json!({"code": -32602, "message": msg}))?;
             let count = body.resolved_count();
             let mut store = state.store.lock().expect("lock store");
+            let now = Utc::now();
             match store.request_lease(
                 &RequestParams {
                     platform_user: user.platform_user.clone(),
@@ -1181,13 +1246,22 @@ fn handle_mcp_tool_call(
                     wait_if_busy: body.wait_if_busy,
                     queue_ttl_secs,
                 },
-                Utc::now(),
+                now,
             ) {
                 Ok(out) => {
                     if out.granted || out.queued || !out.preempted_lease_ids.is_empty() {
                         state.notify_lease_change();
                     }
-                    serde_json::to_value(out).unwrap_or(Value::Null)
+                    let mut val = serde_json::to_value(&out).unwrap_or(Value::Null);
+                    if let Some(lease) = out.lease.as_ref() {
+                        let blocker = if lease.status == LeaseStatus::Queued {
+                            find_earliest_blocker_expiry(&store, lease, now)
+                        } else {
+                            None
+                        };
+                        enrich_wake_hint(&mut val, lease, now, blocker);
+                    }
+                    val
                 }
                 Err(e) => json!({"granted": false, "error": e.to_string()}),
             }
@@ -1216,15 +1290,18 @@ fn handle_mcp_tool_call(
             }
             let store = state.store.lock().expect("lock store");
             check_mcp_lease_owner(&store, user, &args.lease_id)?;
+            let now = Utc::now();
             match store.renew_lease_detailed(
                 &args.lease_id,
                 (args.add_hours * 3600.0).round() as i64,
                 args.reason.as_deref(),
-                Utc::now(),
+                now,
             ) {
                 Ok(outcome) => {
                     state.notify_lease_change();
-                    serde_json::to_value(outcome).unwrap_or(Value::Null)
+                    let mut val = serde_json::to_value(&outcome).unwrap_or(Value::Null);
+                    enrich_wake_hint(&mut val, &outcome.lease, now, None);
+                    val
                 }
                 Err(e) => json!({"renewed": false, "error": e.to_string()}),
             }
@@ -1368,6 +1445,8 @@ mod tests {
         let text = v["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains(r#""granted": true"#));
         assert!(text.contains(r#""platform_user": "zhangsan""#));
+        assert!(text.contains(r#""recommended_wake_at""#));
+        assert!(text.contains(r#""recommended_wake_after_seconds""#));
     }
 
     #[tokio::test]
