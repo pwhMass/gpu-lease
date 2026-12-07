@@ -99,9 +99,10 @@ sudo -E gpu-lease-agent \
 | **`audit`（默认）** | 每 5 秒采集 `nvidia-smi` 显存/利用率/进程并上报控制面；在面板上标出未登记的「实机占用」 | **不修改** `systemd` 设备权限，**不写入**环境文件，**不杀**任何进程 | 刚上线、以透明登记与口头协作为主 |
 | **`enforce`** | 按租约动态放行/收回 `user-<UID>.slice` 下的 `/dev/nvidia*` 设备，写入 `/run/gpu-leases/<user>.{env,json}`；到期过宽限期后按 `SIGUSR1 → SIGTERM → SIGKILL` 清理未获批 GPU 进程 | 不动豁免名单（默认 `root`，可通过 `GPU_LEASE_EVICT_EXEMPT_USERS` 配置）；控制面断网时保持现状（Fail-Open） | 规则稳定后启用强管控 |
 
-> **重要安全提醒（`enforce` 隔离边界）**  
-> `enforce` 依赖 Linux `systemd` 的 `user-<UID>.slice`（cgroups 设备白名单）约束普通用户的 SSH / 终端会话。  
-> **如果普通用户拥有 `sudo` 权限，或在 `docker` 用户组中**，他们可以通过 `sudo`（切到 `root`）或启动特权/挂载 GPU 的 Docker 容器（由 `dockerd` 进程创建，不在 `user-<UID>.slice` 内）**直接绕过隔离**。如需严格管控，请仅对管理员保留 `sudo` / `docker` 组权限。
+> **重要安全提醒（`enforce` 隔离边界与可选 Docker GPU 门禁）**  
+> `enforce` 依赖 Linux `systemd` 的 `user-<UID>.slice`（cgroups 设备白名单）约束普通用户的 SSH / 终端会话；拥有 `sudo` 或 `docker` 组权限的用户可绕过该限制。  
+> - **防误杀保障**：清场逻辑默认识别 Docker 容器——未经门禁托管的存量/管理员容器（无论容器内是否为 root）均自动豁免，不会被误杀。  
+> - **可选 Docker GPU 门禁**：在 `agent.env` 中配置 `GPU_LEASE_DOCKER_GUARD_SOCKET=/run/gpu-lease-docker.sock`（并将用户 `DOCKER_HOST` 指向该 socket）即可按需启用：非 GPU 容器原样透传，带 `--gpus` / `/dev/nvidia*` 的容器自动校验租约、收紧 `DeviceIDs` 并注入不可伪造的 `gpu-lease.owner` 标签（租约过期后走优雅 `docker stop`）。
 
 ---
 

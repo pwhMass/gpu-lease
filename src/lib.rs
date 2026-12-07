@@ -1,3 +1,4 @@
+pub mod docker_guard;
 pub mod gateway;
 pub mod model;
 pub mod nvidia;

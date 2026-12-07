@@ -1,19 +1,24 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use tracing::{info, warn};
 
+use gpu_lease::docker_guard::{
+    inspect_docker_container_labels, read_pid_docker_container_id, run_docker_guard,
+    stop_docker_container, GuardLeaseSnapshot, SharedGuardState, EXEMPT_LABEL, OWNER_LABEL,
+};
 use gpu_lease::model::{ActionPayload, NodeSyncRequest, NodeSyncResponse, Resource};
 use gpu_lease::nvidia::{
     evict_pids_gracefully, probe_compute_pids, probe_local_gpus_with_telemetry, read_pid_uid,
 };
 use gpu_lease::reconcile::{
-    build_node_reconcile_plan, plan_gpu_evictions_with_exempt_uids, write_user_env_file,
-    write_user_lease_state, GpuSystemdDriver, ReconcileMode, ResourceDriver,
+    build_node_reconcile_plan, plan_gpu_evictions_with_ownership, write_user_env_file,
+    write_user_lease_state, GpuSystemdDriver, ProcessOwnership, ReconcileMode, ResourceDriver,
 };
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -63,6 +68,38 @@ struct Cli {
     /// 无 GPU 环境下用于本地联调的模拟卡数量（0 表示调用真实 nvidia-smi）
     #[arg(long, default_value_t = 0)]
     mock_gpus: u32,
+
+    /// 可选：启用 Docker GPU 门禁代理监听的 Unix Socket（如 /run/gpu-lease-docker.sock；不传时读取 GPU_LEASE_DOCKER_GUARD_SOCKET，默认不启用）
+    #[arg(long)]
+    docker_guard_socket: Option<PathBuf>,
+
+    /// 可选：上游真实 Docker Engine Unix Socket（不传时读取 GPU_LEASE_DOCKER_UPSTREAM_SOCKET，默认 /var/run/docker.sock）
+    #[arg(long)]
+    docker_upstream_socket: Option<PathBuf>,
+}
+
+fn resolve_pid_ownership(pid: u32, docker_socket: &Path) -> Option<ProcessOwnership> {
+    if let Some(container_id) = read_pid_docker_container_id(pid) {
+        if let Some(labels) = inspect_docker_container_labels(docker_socket, &container_id) {
+            let is_exempt = labels
+                .get(EXEMPT_LABEL)
+                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+            if !is_exempt {
+                if let Some(owner_user) = labels
+                    .get(OWNER_LABEL)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(ProcessOwnership::DockerOwned {
+                        owner_user: owner_user.to_string(),
+                        container_id,
+                    });
+                }
+            }
+        }
+        return Some(ProcessOwnership::DockerUnmanaged { container_id });
+    }
+    read_pid_uid(pid).map(ProcessOwnership::HostUid)
 }
 
 fn resolve_exempt_uids(spec: &str) -> BTreeSet<u32> {
@@ -129,6 +166,35 @@ async fn main() -> Result<()> {
         ModeArg::Audit => ReconcileMode::Audit,
         ModeArg::Enforce => ReconcileMode::Enforce,
     };
+    let docker_guard_socket = cli.docker_guard_socket.or_else(|| {
+        std::env::var("GPU_LEASE_DOCKER_GUARD_SOCKET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    });
+    let docker_upstream_socket = cli
+        .docker_upstream_socket
+        .or_else(|| {
+            std::env::var("GPU_LEASE_DOCKER_UPSTREAM_SOCKET")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("/var/run/docker.sock"));
+
+    let guard_state: SharedGuardState = Arc::new(RwLock::new(GuardLeaseSnapshot {
+        allowed_gpus_by_user: BTreeMap::new(),
+        exempt_uids: resolve_exempt_uids(&evict_exempt_spec),
+    }));
+    if let Some(listen_sock) = docker_guard_socket.clone() {
+        let upstream_sock = docker_upstream_socket.clone();
+        let st = guard_state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = run_docker_guard(listen_sock, upstream_sock, st, mode).await {
+                warn!(error = %e, "docker-guard socket proxy exited with error");
+            }
+        });
+    }
 
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -207,9 +273,16 @@ async fn main() -> Result<()> {
         );
 
         let mut current_plan_users = BTreeSet::new();
+        let mut allowed_gpus_by_user: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for plan in &plans {
             current_plan_users.insert(plan.linux_username.clone());
             known_users.insert(plan.linux_username.clone());
+            if !plan.allowed_ids.is_empty() {
+                allowed_gpus_by_user.insert(
+                    plan.linux_username.clone(),
+                    plan.allowed_ids.iter().cloned().collect(),
+                );
+            }
             if mode == ReconcileMode::Enforce {
                 let _ = write_user_env_file(&cli.state_dir, &plan.linux_username, &plan.allowed_ids);
             }
@@ -223,6 +296,10 @@ async fn main() -> Result<()> {
                     "reconciled user slice"
                 );
             }
+        }
+        if let Ok(mut st) = guard_state.write() {
+            st.allowed_gpus_by_user = allowed_gpus_by_user;
+            st.exempt_uids = resolve_exempt_uids(&evict_exempt_spec);
         }
 
         // 对曾经拿过卡但现在已无任何活跃租约的用户，显式收回其全部 GPU 放行权限
@@ -271,11 +348,11 @@ async fn main() -> Result<()> {
             }
         }
 
-        // 3. 精准清场：按 (GPU, UID) 清理未获批或已过宽限期的残留进程（共享卡不误伤同卡合法租户；尊重配置豁免名单）
+        // 3. 精准清场：容器感知（未托管/豁免容器绝不误杀，受托管过期容器走 docker stop，裸机进程按 (GPU, UID) 清理）
         if cli.mock_gpus == 0 {
             if let Ok(procs) = probe_compute_pids() {
                 let exempt_uids = resolve_exempt_uids(&evict_exempt_spec);
-                let rogue_pids = plan_gpu_evictions_with_exempt_uids(
+                let eviction = plan_gpu_evictions_with_ownership(
                     &cli.node,
                     &resp.active_leases,
                     &procs,
@@ -288,15 +365,38 @@ async fn main() -> Result<()> {
                             .unwrap_or_else(|| platform_user.to_string())
                     },
                     resolve_local_uid,
-                    read_pid_uid,
+                    |pid| resolve_pid_ownership(pid, &docker_upstream_socket),
                 );
-                if !rogue_pids.is_empty() {
+                if !eviction.pids.is_empty() {
                     warn!(
-                        pids = ?rogue_pids,
+                        pids = ?eviction.pids,
                         mode = ?mode,
-                        "evicting unleased GPU PIDs (SIGUSR1 -> SIGTERM -> SIGKILL)"
+                        "evicting unleased host GPU PIDs (SIGUSR1 -> SIGTERM -> SIGKILL)"
                     );
-                    evict_pids_gracefully(&rogue_pids, cli.evict_delay_secs, mode);
+                    evict_pids_gracefully(&eviction.pids, cli.evict_delay_secs, mode);
+                }
+                if !eviction.docker_containers.is_empty() {
+                    if mode == ReconcileMode::Enforce {
+                        for cid in &eviction.docker_containers {
+                            warn!(
+                                container_id = %cid,
+                                "stopping expired managed Docker GPU container"
+                            );
+                            if let Err(e) = stop_docker_container(
+                                &docker_upstream_socket,
+                                cid,
+                                cli.evict_delay_secs.max(5),
+                            ) {
+                                warn!(container_id = %cid, error = %e, "failed to stop Docker container");
+                            }
+                        }
+                    } else {
+                        warn!(
+                            containers = ?eviction.docker_containers,
+                            mode = ?mode,
+                            "audit: would stop expired managed Docker GPU containers"
+                        );
+                    }
                 }
             }
         }

@@ -179,6 +179,27 @@ where
     )
 }
 
+/// 进程归属解析结果：区分普通宿主机进程、受门禁托管的 Docker 容器与未托管存量容器
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessOwnership {
+    /// 普通宿主机进程（按 Linux UID 判定）
+    HostUid(u32),
+    /// 通过 Docker GPU 门禁创建的容器（带有不可伪造的 `gpu-lease.owner` 标签）
+    DockerOwned {
+        owner_user: String,
+        container_id: String,
+    },
+    /// 未打 `gpu-lease.owner` 标签或显式标记 `gpu-lease.exempt=true` 的容器（默认豁免，防止误杀存量/非 root 容器）
+    DockerUnmanaged { container_id: String },
+}
+
+/// 精准清场计划：区分宿主机 PID 与受托管的过期 Docker 容器
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EvictionPlan {
+    pub pids: Vec<u32>,
+    pub docker_containers: Vec<String>,
+}
+
 /// 同 `plan_gpu_evictions_with_owners`，但允许通过配置注入豁免驱逐的 UID 集合（如 `root` UID 0 或基础服务账号）
 #[allow(clippy::too_many_arguments)]
 pub fn plan_gpu_evictions_with_exempt_uids<F, U, P>(
@@ -196,8 +217,42 @@ where
     U: Fn(&str) -> Option<u32>,
     P: Fn(u32) -> Option<u32>,
 {
+    plan_gpu_evictions_with_ownership(
+        node,
+        leases,
+        processes,
+        now,
+        exempt_uids,
+        resolve_linux_user,
+        resolve_user_uid,
+        |pid| resolve_pid_uid(pid).map(ProcessOwnership::HostUid),
+    )
+    .pids
+}
+
+/// 容器感知的按 `(gpu_id, owner)` 精准清场计划：
+/// - `DockerUnmanaged`（未经过门禁或标记豁免的 Docker 容器）：**无条件豁免**，彻底杜绝容器内非 root UID 导致的误杀；
+/// - `DockerOwned`（门禁注入 `gpu-lease.owner` 的容器）：按 `owner_user` 核对租约——有租约则无条件放行（无论容器内 UID 是 0 还是 1000），过期后进入 `docker_containers` 精准停止；
+/// - `HostUid`（裸机进程）：沿用原 `(gpu_id, uid)` + `exempt_uids` 逻辑。
+#[allow(clippy::too_many_arguments)]
+pub fn plan_gpu_evictions_with_ownership<F, U, O>(
+    node: &str,
+    leases: &[Lease],
+    processes: &[GpuProcess],
+    now: DateTime<Utc>,
+    exempt_uids: &BTreeSet<u32>,
+    resolve_linux_user: F,
+    resolve_user_uid: U,
+    resolve_pid_ownership: O,
+) -> EvictionPlan
+where
+    F: Fn(&str, &str) -> String,
+    U: Fn(&str) -> Option<u32>,
+    O: Fn(u32) -> Option<ProcessOwnership>,
+{
     let mut held_gpus: BTreeSet<&str> = BTreeSet::new();
     let mut held_gpu_uids: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+    let mut held_gpu_users: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
 
     for lease in leases {
         if lease.node != node
@@ -211,6 +266,10 @@ where
         let owner_uid = resolve_user_uid(&linux_user);
         for rid in &lease.resource_ids {
             held_gpus.insert(rid.as_str());
+            held_gpu_users
+                .entry(rid.as_str())
+                .or_default()
+                .insert(linux_user.clone());
             if let Some(uid) = owner_uid {
                 held_gpu_uids.entry(rid.as_str()).or_default().insert(uid);
             }
@@ -218,13 +277,39 @@ where
     }
 
     let mut protected_pids: BTreeSet<u32> = BTreeSet::new();
+    let mut protected_containers: BTreeSet<String> = BTreeSet::new();
+    let mut candidate_containers: BTreeSet<String> = BTreeSet::new();
+    let mut docker_pids: BTreeSet<u32> = BTreeSet::new();
+
     for process in processes {
-        match resolve_pid_uid(process.pid) {
-            // 配置化豁免名单（例如由 agent.env 的 GPU_LEASE_EVICT_EXEMPT_USERS 注入 root）
-            Some(pid_uid) if exempt_uids.contains(&pid_uid) => {
+        match resolve_pid_ownership(process.pid) {
+            Some(ProcessOwnership::DockerUnmanaged { container_id }) => {
+                // 未受门禁托管或显式豁免的 Docker 容器一律保护，防止误杀
+                protected_pids.insert(process.pid);
+                protected_containers.insert(container_id);
+                docker_pids.insert(process.pid);
+            }
+            Some(ProcessOwnership::DockerOwned {
+                owner_user,
+                container_id,
+            }) => {
+                docker_pids.insert(process.pid);
+                let allowed = held_gpus.contains(process.gpu_id.as_str())
+                    && held_gpu_users
+                        .get(process.gpu_id.as_str())
+                        .is_some_and(|users| users.contains(&owner_user));
+                if allowed {
+                    protected_pids.insert(process.pid);
+                    protected_containers.insert(container_id);
+                } else {
+                    candidate_containers.insert(container_id);
+                }
+            }
+            Some(ProcessOwnership::HostUid(pid_uid)) if exempt_uids.contains(&pid_uid) => {
+                // 配置化豁免名单（例如由 agent.env 的 GPU_LEASE_EVICT_EXEMPT_USERS 注入 root）
                 protected_pids.insert(process.pid);
             }
-            Some(pid_uid) => {
+            Some(ProcessOwnership::HostUid(pid_uid)) => {
                 if !held_gpus.contains(process.gpu_id.as_str()) {
                     continue;
                 }
@@ -242,13 +327,23 @@ where
         }
     }
 
-    processes
+    let pids = processes
         .iter()
         .map(|process| process.pid)
-        .filter(|pid| *pid > 0 && !protected_pids.contains(pid))
+        .filter(|pid| *pid > 0 && !protected_pids.contains(pid) && !docker_pids.contains(pid))
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .collect()
+        .collect();
+
+    let docker_containers = candidate_containers
+        .into_iter()
+        .filter(|cid| !protected_containers.contains(cid))
+        .collect();
+
+    EvictionPlan {
+        pids,
+        docker_containers,
+    }
 }
 
 /// 将用户本机租约状态原子写入 `<dir>/<linux_user>.json`，供 `gpu-lease-wait` 监听

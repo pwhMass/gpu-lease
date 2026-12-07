@@ -9,6 +9,7 @@
 - 文档已精简：仅保留极简 `README.md` 与面向实验室成员的 `docs/user-guide.md`，降低快速迭代期的维护成本，全量脱敏。
 
 ## 最近变更
+- 2026-12-07：新增可选 Docker GPU 门禁 Unix Socket 代理（`src/docker_guard.rs`，默认关闭，通过 `GPU_LEASE_DOCKER_GUARD_SOCKET` 按需开启：非 GPU 容器透传，GPU 容器按 `SO_PEERCRED` 校验租约并注入 `gpu-lease.owner` 标签）；同步升级 `gpu-lease-agent` 容器感知防误杀清场逻辑（存量/豁免容器绝不误杀，托管过期容器走优雅 `docker stop`）；`cargo test` 全量 114 项通过。
 - 2026-12-07：重写 `README.md` 为极简人类可读手册，新增面向普通成员的 `docs/user-guide.md`，移除冗长运维/API 拆分文档，完成脱敏并推送开源仓库。
 - 2026-12-07：补齐 MCP `initialize` `instructions` 系统提示词、5 个工具的 `2025-03-26` `annotations` 与参数说明，更新 [LAB-GPU-AGENTS.md](deploy/agent-rules/LAB-GPU-AGENTS.md)；通过双 harness 实机自检。
 - 2026-12-07：新增轻量 FIFO 忙时排队（`wait_if_busy` / `queue_ttl_hours`）、MCP 协议与参数加固、可配置清场豁免（`GPU_LEASE_EVICT_EXEMPT_USERS=root`）与 `user-0.slice` root 逃生通道；完成单机 `enforce` 压测与回滚及双交叉审计。
