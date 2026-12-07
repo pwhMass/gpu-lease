@@ -9,8 +9,8 @@ use clap::{Parser, ValueEnum};
 use tracing::{info, warn};
 
 use gpu_lease::docker_guard::{
-    inspect_docker_container_labels, read_pid_docker_container_id, run_docker_guard,
-    stop_docker_container, GuardLeaseSnapshot, SharedGuardState, EXEMPT_LABEL, OWNER_LABEL,
+    inspect_docker_container_labels, run_docker_guard, stop_docker_container, GuardLeaseSnapshot,
+    SharedGuardState, EXEMPT_LABEL, OWNER_LABEL,
 };
 use gpu_lease::model::{ActionPayload, NodeSyncRequest, NodeSyncResponse, Resource};
 use gpu_lease::nvidia::{
@@ -78,9 +78,22 @@ struct Cli {
     docker_upstream_socket: Option<PathBuf>,
 }
 
-fn resolve_pid_ownership(pid: u32, docker_socket: &Path) -> Option<ProcessOwnership> {
-    if let Some(container_id) = read_pid_docker_container_id(pid) {
-        if let Some(labels) = inspect_docker_container_labels(docker_socket, &container_id) {
+fn resolve_pid_ownership(
+    pid: u32,
+    docker_socket: &Path,
+    label_cache: &mut BTreeMap<String, Option<BTreeMap<String, String>>>,
+) -> Option<ProcessOwnership> {
+    let Ok(cgroup_raw) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        // 读 cgroup 失败（如竞态退出或权限受限）返回 Unknown 保守保护，避免误杀容器进程
+        return Some(ProcessOwnership::Unknown);
+    };
+    if let Some(container_id) =
+        gpu_lease::docker_guard::parse_docker_container_id_from_cgroup(&cgroup_raw)
+    {
+        let labels_opt = label_cache
+            .entry(container_id.clone())
+            .or_insert_with(|| inspect_docker_container_labels(docker_socket, &container_id));
+        if let Some(labels) = labels_opt {
             let is_exempt = labels
                 .get(EXEMPT_LABEL)
                 .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
@@ -183,7 +196,8 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("/var/run/docker.sock"));
 
     let guard_state: SharedGuardState = Arc::new(RwLock::new(GuardLeaseSnapshot {
-        allowed_gpus_by_user: BTreeMap::new(),
+        allowed_gpus_by_uid: BTreeMap::new(),
+        uid_usernames: BTreeMap::new(),
         exempt_uids: resolve_exempt_uids(&evict_exempt_spec),
     }));
     if let Some(listen_sock) = docker_guard_socket.clone() {
@@ -273,16 +287,9 @@ async fn main() -> Result<()> {
         );
 
         let mut current_plan_users = BTreeSet::new();
-        let mut allowed_gpus_by_user: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for plan in &plans {
             current_plan_users.insert(plan.linux_username.clone());
             known_users.insert(plan.linux_username.clone());
-            if !plan.allowed_ids.is_empty() {
-                allowed_gpus_by_user.insert(
-                    plan.linux_username.clone(),
-                    plan.allowed_ids.iter().cloned().collect(),
-                );
-            }
             if mode == ReconcileMode::Enforce {
                 let _ = write_user_env_file(&cli.state_dir, &plan.linux_username, &plan.allowed_ids);
             }
@@ -297,8 +304,37 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        // 更新 Docker 门禁快照：按内核 UID 索引并记录每张卡租约截止时间（控制面断连后过期租约自动停发新容器）
+        let mut allowed_gpus_by_uid: BTreeMap<u32, BTreeMap<String, chrono::DateTime<chrono::Utc>>> =
+            BTreeMap::new();
+        let mut uid_usernames: BTreeMap<u32, String> = BTreeMap::new();
+        for lease in &resp.active_leases {
+            if lease.node != cli.node || lease.kind != "gpu" || !lease.status.allows_new_open() {
+                continue;
+            }
+            let linux_user = resp
+                .linux_user_map
+                .get(&lease.platform_user)
+                .cloned()
+                .unwrap_or_else(|| lease.platform_user.clone());
+            if let Some(uid) = resolve_local_uid(&linux_user) {
+                uid_usernames.insert(uid, linux_user);
+                let user_gpus = allowed_gpus_by_uid.entry(uid).or_default();
+                for rid in &lease.resource_ids {
+                    user_gpus
+                        .entry(rid.clone())
+                        .and_modify(|exp| {
+                            if lease.expires_at > *exp {
+                                *exp = lease.expires_at;
+                            }
+                        })
+                        .or_insert(lease.expires_at);
+                }
+            }
+        }
         if let Ok(mut st) = guard_state.write() {
-            st.allowed_gpus_by_user = allowed_gpus_by_user;
+            st.allowed_gpus_by_uid = allowed_gpus_by_uid;
+            st.uid_usernames = uid_usernames;
             st.exempt_uids = resolve_exempt_uids(&evict_exempt_spec);
         }
 
@@ -352,6 +388,20 @@ async fn main() -> Result<()> {
         if cli.mock_gpus == 0 {
             if let Ok(procs) = probe_compute_pids() {
                 let exempt_uids = resolve_exempt_uids(&evict_exempt_spec);
+                let mut label_cache: BTreeMap<String, Option<BTreeMap<String, String>>> =
+                    BTreeMap::new();
+                let ownership_by_pid: BTreeMap<u32, Option<ProcessOwnership>> = procs
+                    .iter()
+                    .map(|p| p.pid)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|pid| {
+                        (
+                            pid,
+                            resolve_pid_ownership(pid, &docker_upstream_socket, &mut label_cache),
+                        )
+                    })
+                    .collect();
                 let eviction = plan_gpu_evictions_with_ownership(
                     &cli.node,
                     &resp.active_leases,
@@ -365,7 +415,7 @@ async fn main() -> Result<()> {
                             .unwrap_or_else(|| platform_user.to_string())
                     },
                     resolve_local_uid,
-                    |pid| resolve_pid_ownership(pid, &docker_upstream_socket),
+                    |pid| ownership_by_pid.get(&pid).cloned().flatten(),
                 );
                 if !eviction.pids.is_empty() {
                     warn!(

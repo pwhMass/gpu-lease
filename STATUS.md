@@ -9,7 +9,8 @@
 - 文档已精简：仅保留极简 `README.md` 与面向实验室成员的 `docs/user-guide.md`，降低快速迭代期的维护成本，全量脱敏。
 
 ## 最近变更
-- 2026-12-07：新增可选 Docker GPU 门禁 Unix Socket 代理（`src/docker_guard.rs`，默认关闭，通过 `GPU_LEASE_DOCKER_GUARD_SOCKET` 按需开启：非 GPU 容器透传，GPU 容器按 `SO_PEERCRED` 校验租约并注入 `gpu-lease.owner` 标签）；同步升级 `gpu-lease-agent` 容器感知防误杀清场逻辑（存量/豁免容器绝不误杀，托管过期容器走优雅 `docker stop`）；`cargo test` 全量 114 项通过。
+- 2026-12-07：完成 `gpt-6.2-sol` 交叉审计修复（阻断 HTTP keep-alive/pipeline 复用绕过、大小写无关 JSON 校验与畸形 Fail-Closed、覆盖镜像 `gpu-lease.exempt` 标签、按内核 UID+截止时间缓存门禁快照、未知归属 PID 保护及监听/上游路径防重合）；在闲置 RTX 5060 Ti 节点完成 5 场景实机 `enforce` 验证（裸机进程、非 GPU 容器、无租约拦截、未托管非 root 容器防误杀、托管容器到期 `docker stop` 全通过且零残留）；同步重写 MCP 置顶版 [user-guide.md](docs/user-guide.md)。
+- 2026-12-07：新增可选 Docker GPU 门禁 Unix Socket 代理（`src/docker_guard.rs`，默认关闭，通过 `GPU_LEASE_DOCKER_GUARD_SOCKET` 按需开启：非 GPU 容器透传，GPU 容器按 `SO_PEERCRED` 校验租约并注入 `gpu-lease.owner` 标签）；同步升级 `gpu-lease-agent` 容器感知防误杀清场逻辑。
 - 2026-12-07：重写 `README.md` 为极简人类可读手册，新增面向普通成员的 `docs/user-guide.md`，移除冗长运维/API 拆分文档，完成脱敏并推送开源仓库。
 - 2026-12-07：补齐 MCP `initialize` `instructions` 系统提示词、5 个工具的 `2025-03-26` `annotations` 与参数说明，更新 [LAB-GPU-AGENTS.md](deploy/agent-rules/LAB-GPU-AGENTS.md)；通过双 harness 实机自检。
 - 2026-12-07：新增轻量 FIFO 忙时排队（`wait_if_busy` / `queue_ttl_hours`）、MCP 协议与参数加固、可配置清场豁免（`GPU_LEASE_EVICT_EXEMPT_USERS=root`）与 `user-0.slice` root 逃生通道；完成单机 `enforce` 压测与回滚及双交叉审计。

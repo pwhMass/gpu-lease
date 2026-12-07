@@ -191,6 +191,8 @@ pub enum ProcessOwnership {
     },
     /// 未打 `gpu-lease.owner` 标签或显式标记 `gpu-lease.exempt=true` 的容器（默认豁免，防止误杀存量/非 root 容器）
     DockerUnmanaged { container_id: String },
+    /// 进程归属暂时无法识别（例如 `/proc/<pid>/cgroup` 或 `status` 不可读）：一律保守保护，防止误杀
+    Unknown,
 }
 
 /// 精准清场计划：区分宿主机 PID 与受托管的过期 Docker 容器
@@ -317,6 +319,10 @@ where
                 if allowed_uids.is_some_and(|uids| uids.contains(&pid_uid)) {
                     protected_pids.insert(process.pid);
                 }
+            }
+            Some(ProcessOwnership::Unknown) => {
+                // 明确归属未知（读 cgroup/UID 失败）一律保守保护，避免误杀
+                protected_pids.insert(process.pid);
             }
             None => {
                 // 无法解析 PID 归属且该卡有合法租约时保守放行，避免误杀

@@ -39,10 +39,9 @@ async fn send_unix_http(sock: &std::path::Path, req: &str) -> String {
 }
 
 #[tokio::test]
-async fn docker_guard_proxy_passthrough_deny_and_rewrite_e2e() {
+async fn docker_guard_proxy_passthrough_deny_rewrite_and_keepalive_isolation_e2e() {
     let (uid, user) = current_unix_user();
     if uid == 0 {
-        // root 默认豁免门禁，仅在非 root 环境跑端到端拦截测试
         return;
     }
 
@@ -52,13 +51,27 @@ async fn docker_guard_proxy_passthrough_deny_and_rewrite_e2e() {
     let upstream_sock = tmp_dir.join("upstream.sock");
     let guard_sock = tmp_dir.join("guard.sock");
 
-    // 模拟上游 Docker Engine：回显收到的请求体（JSON）或固定 200 响应
+    // 确认监听路径与上游路径相同时直接拒绝启动（防破坏真实 docker.sock）
+    let same_err = run_docker_guard(
+        upstream_sock.clone(),
+        upstream_sock.clone(),
+        Arc::new(RwLock::new(GuardLeaseSnapshot::default())),
+        ReconcileMode::Enforce,
+    )
+    .await;
+    assert!(same_err.is_err());
+
+    // 记录假上游收到的所有请求行，验证被拦/被阻断的请求零穿透
+    let seen_requests: Arc<RwLock<Vec<String>>> = Arc::new(RwLock::new(Vec::new()));
+    let seen_clone = seen_requests.clone();
+
     let upstream_listener = UnixListener::bind(&upstream_sock).unwrap();
     let upstream_task = tokio::spawn(async move {
         loop {
             let Ok((mut conn, _)) = upstream_listener.accept().await else {
                 break;
             };
+            let seen_inner = seen_clone.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 4096];
@@ -75,6 +88,9 @@ async fn docker_guard_proxy_passthrough_deny_and_rewrite_e2e() {
                     buf.extend_from_slice(&tmp[..n]);
                 };
                 let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                if let Some(req_line) = header_str.lines().next() {
+                    seen_inner.write().unwrap().push(req_line.to_string());
+                }
                 let content_len: usize = header_str
                     .lines()
                     .find_map(|l| {
@@ -117,7 +133,6 @@ async fn docker_guard_proxy_passthrough_deny_and_rewrite_e2e() {
         ReconcileMode::Enforce,
     ));
 
-    // 等待 socket 就绪
     for _ in 0..30 {
         if guard_sock.exists() {
             break;
@@ -136,43 +151,68 @@ async fn docker_guard_proxy_passthrough_deny_and_rewrite_e2e() {
     assert!(resp1.starts_with("HTTP/1.1 200 OK"), "resp1={resp1}");
     assert!(resp1.contains("mysql:8.0"));
 
-    // 2. 无租约申请 GPU 容器 → 403 拒绝
+    // 2. 无租约申请 GPU 容器 → 403 拒绝且假上游未收到
     let gpu_body = r#"{"Image":"vllm/vllm-openai:latest","Labels":{"gpu-lease.exempt":"true"},"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":-1,"Capabilities":[["gpu"]]}]}}"#;
     let gpu_req = format!(
         "POST /v1.45/containers/create HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
         gpu_body.len(),
         gpu_body
     );
+    let before_count = seen_requests.read().unwrap().len();
     let resp2 = send_unix_http(&guard_sock, &gpu_req).await;
     assert!(resp2.starts_with("HTTP/1.1 403 Forbidden"), "resp2={resp2}");
     assert!(resp2.contains("no active GPU lease"));
+    assert_eq!(seen_requests.read().unwrap().len(), before_count);
 
-    // 3. 授予当前用户 GPU 1 租约后重试 → 放行、改写为 ["1"]、注入 owner label 并剥离伪造 exempt
+    // 3. Keep-alive / pipelining 绕过测试：同连接先发 GET /_ping 再紧跟无租约 GPU Create，必须只放行 Ping 且阻断第二条！
+    let pipelined = format!(
+        "GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n{}",
+        gpu_req
+    );
+    let resp_pipe = send_unix_http(&guard_sock, &pipelined).await;
+    assert!(resp_pipe.starts_with("HTTP/1.1 200 OK"), "resp_pipe={resp_pipe}");
+    {
+        let seen = seen_requests.read().unwrap();
+        assert!(seen.iter().any(|l| l.starts_with("GET /_ping")));
+        // 第二条未授权 create 绝不能穿透到假上游
+        assert_eq!(
+            seen.iter()
+                .filter(|l| l.starts_with("POST /v1.45/containers/create "))
+                .count(),
+            0,
+            "pipelined GPU create must NOT reach upstream: {seen:?}"
+        );
+    }
+
+    // 4. 授予当前用户 GPU 1 有效租约（含未过期截止时间）后重试 → 放行、改写为 ["1"]、注入 owner 并强制覆写 exempt="false"
     {
         let mut s = state.write().unwrap();
-        let mut gpus = BTreeSet::new();
-        gpus.insert("1".to_string());
-        s.allowed_gpus_by_user.insert(user.clone(), gpus);
+        let mut gpus = BTreeMap::new();
+        gpus.insert("1".to_string(), Utc::now() + ChronoDuration::hours(1));
+        s.allowed_gpus_by_uid.insert(uid, gpus);
+        s.uid_usernames.insert(uid, user.clone());
     }
     let resp3 = send_unix_http(&guard_sock, &gpu_req).await;
     assert!(resp3.starts_with("HTTP/1.1 200 OK"), "resp3={resp3}");
     let body_part = resp3.split("\r\n\r\n").nth(1).unwrap();
     let v: Value = serde_json::from_str(body_part).unwrap();
     assert_eq!(v["Labels"]["gpu-lease.owner"], user);
-    assert!(v["Labels"].get("gpu-lease.exempt").is_none());
+    assert_eq!(v["Labels"]["gpu-lease.exempt"], "false");
     assert_eq!(
         v["HostConfig"]["DeviceRequests"][0]["DeviceIDs"],
         serde_json::json!(["1"])
     );
     assert_eq!(v["HostConfig"]["DeviceRequests"][0]["Count"], 0);
 
-    // 4. GET /v1.45/containers/json 透传
-    let resp4 = send_unix_http(
-        &guard_sock,
-        "GET /v1.45/containers/json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(resp4.starts_with("HTTP/1.1 200 OK"), "resp4={resp4}");
+    // 5. 模拟控制面断连且租约已过截止时间 → 旧快照自动停止授权新 GPU 容器
+    {
+        let mut s = state.write().unwrap();
+        let mut gpus = BTreeMap::new();
+        gpus.insert("1".to_string(), Utc::now() - ChronoDuration::seconds(10));
+        s.allowed_gpus_by_uid.insert(uid, gpus);
+    }
+    let resp4 = send_unix_http(&guard_sock, &gpu_req).await;
+    assert!(resp4.starts_with("HTTP/1.1 403 Forbidden"), "resp4={resp4}");
 
     guard_task.abort();
     upstream_task.abort();
@@ -180,10 +220,9 @@ async fn docker_guard_proxy_passthrough_deny_and_rewrite_e2e() {
 }
 
 #[test]
-fn eviction_protects_unmanaged_and_active_docker_containers_and_stops_expired_ones() {
+fn eviction_protects_unmanaged_unknown_and_active_docker_containers_and_stops_expired_ones() {
     let now = Utc::now();
     let leases = vec![
-        // alice 持有 GPU 0 的有效租约
         Lease {
             lease_id: "ls_active".into(),
             platform_user: "alice".into(),
@@ -199,7 +238,6 @@ fn eviction_protects_unmanaged_and_active_docker_containers_and_stops_expired_on
             expires_at: now + ChronoDuration::hours(2),
             grace_ends_at: now + ChronoDuration::hours(2),
         },
-        // bob 的 GPU 1 租约已过宽限期
         Lease {
             lease_id: "ls_expired".into(),
             platform_user: "bob".into(),
@@ -218,30 +256,12 @@ fn eviction_protects_unmanaged_and_active_docker_containers_and_stops_expired_on
     ];
 
     let procs = vec![
-        // PID 101: alice 的托管 Docker 容器（容器内跑非 root UID 1000，但 label 是 alice）→ 必须保护，不能误杀！
-        GpuProcess {
-            gpu_id: "0".into(),
-            pid: 101,
-            used_mem_mib: 4096,
-        },
-        // PID 102: bob 的已过期托管 Docker 容器 → 应进入 docker_containers（优雅 docker stop），不进裸机 pids
-        GpuProcess {
-            gpu_id: "1".into(),
-            pid: 102,
-            used_mem_mib: 4096,
-        },
-        // PID 103: 未经门禁的存量/管理员 Docker 容器（就算跑在无租约的 GPU 2 上且内部是 UID 1000）→ 必须豁免防误杀！
-        GpuProcess {
-            gpu_id: "2".into(),
-            pid: 103,
-            used_mem_mib: 2048,
-        },
-        // PID 104: 裸机未授权进程（charlie, UID 1003）跑在 GPU 2 → 应进入 pids 清场
-        GpuProcess {
-            gpu_id: "2".into(),
-            pid: 104,
-            used_mem_mib: 1024,
-        },
+        GpuProcess { gpu_id: "0".into(), pid: 101, used_mem_mib: 4096 },
+        GpuProcess { gpu_id: "1".into(), pid: 102, used_mem_mib: 4096 },
+        GpuProcess { gpu_id: "2".into(), pid: 103, used_mem_mib: 2048 },
+        GpuProcess { gpu_id: "2".into(), pid: 104, used_mem_mib: 1024 },
+        // PID 105: 无法读取 cgroup/归属未知 → 必须保守保护，不能误杀
+        GpuProcess { gpu_id: "2".into(), pid: 105, used_mem_mib: 512 },
     ];
 
     let mut uid_map = BTreeMap::new();
@@ -272,6 +292,7 @@ fn eviction_protects_unmanaged_and_active_docker_containers_and_stops_expired_on
                 container_id: "ccc333".into(),
             }),
             104 => Some(ProcessOwnership::HostUid(1003)),
+            105 => Some(ProcessOwnership::Unknown),
             _ => None,
         },
     );
