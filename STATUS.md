@@ -9,6 +9,7 @@
 - 文档结构清晰：`README.md`（极简入口）+ `docs/user-guide.md`（MCP 置顶 + 排队策略 + Web 面板）+ `docs/install.md`（简单安装手册）+ `docs/features.md`（详细功能手册），全量脱敏。
 
 ## 最近变更
+- 2026-12-07：升级 `idle-llm-runner` 支持 `docker` / `sglang` / `vllm` 三种引擎模式、空闲冷却期（`--idle-cooldown-secs`）、`SIGTERM` 优雅让卡与启动状态文件同步竞态修复，已在 RTX PRO 6000 节点启用 `idle-llm-runner.service` 托管 Qwen4-35B 容器（Docker 模式 + 5 分钟空闲冷却）。
 - 2026-12-07：短租约 `EXPIRING_SOON` 阈值改为 `min(15m, duration/3)` 避免短租约刚建即触发快到期，`/api/leases/:id/wait` 新增 `ignore_status` 参数支持忽略已处理告警继续阻塞，并将 MCP `instructions` 细化为按场景自动二选一的默认路由（`QUEUED`/`SPOT`/无定时器默认 `curl -sSN`，`NORMAL` 长租约默认宿主定时器）。
 - 2026-12-07：新增免本地工具 `watch_url` + 流式阻塞订阅：`resource_request` / `resource_renew` 返回单租约只读 HMAC 签名 `watch_url`（排队自动附带 `was_queued=true`），`GET /api/leases/:id/wait` 支持 `watch_token` 鉴权及 `mode=stream`（25s 空白保活，事件触发输出合法 JSON 并退出，支持单行 `curl -sSN "${watch_url}&mode=stream"`）；同步更新 MCP `instructions`、工具描述与全套文档。
 - 2026-12-07：实现纯远端 MCP 零二进制唤醒体验：`resource_request` 与 `resource_renew`（含排队状态）新增 `recommended_wake_at` / `recommended_wake_after_seconds`，同步精简 MCP `instructions` 与手册为「纯远端 MCP + 宿主定时唤醒」优先；底层保留 `GET /api/leases/:id/wait` 30s 长轮询与 `gpu-lease-wait` 供本机/脚本按需使用。
