@@ -992,12 +992,34 @@
         </tr>`).join('');
     }
 
-    async function loadFeedback() {
+    const openReplyIds = new Set();
+    const replyDrafts = new Map();
+    let lastFeedbackSig = '';
+
+    async function loadFeedback(forceRender = false) {
       if (!tokenEl.value.trim()) return;
       const res = await fetch('/api/feedback?limit=100', { headers: headers() });
       if (!res.ok) return;
       const data = await res.json();
       const msgs = data.messages || [];
+      const sig = JSON.stringify(msgs);
+      if (!forceRender && sig === lastFeedbackSig && openReplyIds.size > 0) {
+        return;
+      }
+      lastFeedbackSig = sig;
+
+      // 在重绘前保留当前已输入内容与焦点状态，避免定时刷新打断输入
+      const activeEl = document.activeElement;
+      const focusedReplyId = (activeEl && activeEl.id && activeEl.id.startsWith('replyInput-'))
+        ? Number(activeEl.id.slice('replyInput-'.length))
+        : null;
+      const selStart = focusedReplyId !== null ? activeEl.selectionStart : null;
+      const selEnd = focusedReplyId !== null ? activeEl.selectionEnd : null;
+      for (const pid of openReplyIds) {
+        const curInp = document.getElementById(`replyInput-${pid}`);
+        if (curInp) replyDrafts.set(pid, curInp.value);
+      }
+
       const roots = msgs.filter(m => !m.parent_id);
       const repliesByParent = new Map();
       for (const m of msgs) {
@@ -1015,6 +1037,8 @@
       list.innerHTML = roots.map(m => {
         const canDel = currentUser && (currentUser.is_admin || currentUser.platform_user === m.platform_user);
         const replies = (repliesByParent.get(m.id) || []).slice().reverse();
+        const isOpen = openReplyIds.has(m.id);
+        const draft = replyDrafts.get(m.id) || '';
         const repliesHtml = replies.length ? `
           <div style="margin-top:8px;padding-left:12px;border-left:2px solid var(--border);display:flex;flex-direction:column;gap:6px;">
             ${replies.map(r => {
@@ -1041,26 +1065,40 @@
               </div>
               <div class="btn-row">
                 <span class="muted">${esc(new Date(m.created_at).toLocaleString())}</span>
-                <button class="ghost sm" onclick="toggleReplyBox(${m.id})">回复</button>
+                <button class="ghost sm" onclick="toggleReplyBox(${m.id})">${isOpen ? '收起' : '回复'}</button>
                 ${canDel ? `<button class="ghost sm" onclick="deleteFeedback(${m.id})">删除</button>` : ''}
               </div>
             </div>
             <div class="fb-content">${esc(m.content)}</div>
             ${repliesHtml}
-            <div id="replyBox-${m.id}" style="display:none;margin-top:8px;gap:6px;align-items:center;">
-              <input id="replyInput-${m.id}" type="text" placeholder="写下回复..." style="flex:1;" onkeydown="if(event.key==='Enter')submitReply(${m.id})" />
+            <div id="replyBox-${m.id}" style="display:${isOpen ? 'flex' : 'none'};margin-top:8px;gap:6px;align-items:center;">
+              <input id="replyInput-${m.id}" type="text" value="${esc(draft)}" placeholder="写下回复..." style="flex:1;" oninput="replyDrafts.set(${m.id}, this.value)" onkeydown="if(event.key==='Enter')submitReply(${m.id})" />
               <button class="secondary sm" onclick="submitReply(${m.id})">发送</button>
             </div>
           </div>`;
       }).join('');
+
+      if (focusedReplyId !== null) {
+        const restored = document.getElementById(`replyInput-${focusedReplyId}`);
+        if (restored) {
+          restored.focus();
+          if (selStart !== null && selEnd !== null) {
+            try { restored.setSelectionRange(selStart, selEnd); } catch (_) {}
+          }
+        }
+      }
     }
 
     function toggleReplyBox(parentId) {
       const box = document.getElementById(`replyBox-${parentId}`);
       if (!box) return;
-      const open = box.style.display === 'flex';
-      box.style.display = open ? 'none' : 'flex';
-      if (!open) {
+      const isOpen = openReplyIds.has(parentId);
+      if (isOpen) {
+        openReplyIds.delete(parentId);
+        box.style.display = 'none';
+      } else {
+        openReplyIds.add(parentId);
+        box.style.display = 'flex';
         const inp = document.getElementById(`replyInput-${parentId}`);
         if (inp) inp.focus();
       }
@@ -1083,8 +1121,10 @@
         toast(data.error || '回复失败', 'err');
         return;
       }
+      openReplyIds.delete(parentId);
+      replyDrafts.delete(parentId);
       toast('回复已发布', 'ok');
-      await loadFeedback();
+      await loadFeedback(true);
     }
 
     async function submitFeedback() {
