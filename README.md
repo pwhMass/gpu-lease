@@ -86,7 +86,7 @@ sudo -E gpu-lease-agent \
   --mode audit
 ```
 
-生产环境推荐使用 `deploy/systemd/*.service` 与 `deploy/env/*.env.example` 托管，详见运维手册。
+生产环境推荐使用 `deploy/systemd/*.service` 与 `deploy/env/*.env.example` 托管。
 
 ---
 
@@ -105,9 +105,8 @@ sudo -E gpu-lease-agent \
 
 ---
 
-## 详细文档导航
+## 文档
 
-- [部署与运维手册](docs/deployment-and-ops.md)：控制面与 GPU 节点 `systemd` 部署、Key 哈希与轮换、从 `audit` 平滑切 `enforce`（含 `root` 逃生口与权限边界）、常用排障命令
-- [REST API、CLI 与 MCP 接入指南](docs/api-and-mcp.md)：完整 REST 接口（含按型号调度、正/负 `add_hours`、留言板、排队）、`gpu-lease-ctl` / `gpu-lease-wait` 用法、AI Agent MCP 接入
-- [实验室 AI Agent 协作规范](deploy/agent-rules/LAB-GPU-AGENTS.md)：可直接放入共享目录的 12 行 Agent 用卡规范
-- [架构决策记录](decisions.md)：核心解耦与设计取舍说明
+- **[普通用户手册](docs/user-guide.md)**：面向实验室成员的完整操作指南（可直接转发群里）
+- [实验室 AI Agent 协作规范](deploy/agent-rules/LAB-GPU-AGENTS.md)：给 AI Coding Agent 用的 12 行用卡规则
+- [架构决策记录](decisions.md)：核心设计取舍
