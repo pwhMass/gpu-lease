@@ -6,7 +6,7 @@
 - 核心功能完整：`gpu-lease-server`（中心控制面 / Web UI / REST / MCP / ForwardAuth）、`gpu-lease-agent`（Pull-only 节点守护进程，支持 `audit` 只读灰度与 `enforce` cgroups 隔离）、`idle-llm-runner`（空闲推理 Spot Runner）、`gpu-lease-ctl` 与 `gpu-lease-wait`。
 - 控制面已部署最新版 `gpu-lease-server`（含轻量 FIFO 排队、MCP `2025-03-26` `instructions` + 工具 `annotations` 与输入加固），全部 GPU 节点处于 `audit` 模式运行。
 - 双真实 Agent Harness 端到端验证通过：Codex 与 `pi` 直连 `/mcp` 均一次跑通概览、独占/共享申请、忙时排队、同用户续租、释放自动晋升、历史查询与零残留清理。
-- 文档已精简：仅保留极简 `README.md` 与面向实验室成员的 `docs/user-guide.md`，降低快速迭代期的维护成本，全量脱敏。
+- 文档结构清晰：`README.md`（极简入口）+ `docs/user-guide.md`（MCP 置顶 + 排队策略 + Web 面板）+ `docs/install.md`（简单安装手册）+ `docs/features.md`（详细功能手册），全量脱敏。
 
 ## 最近变更
 - 2026-12-07：落地半自觉排队与 MCP 体验升级，并已部署到线上控制面 `lab-control`：明确 `exclusive` 默认独占与 `gpu-lease-wait` 写入 MCP `instructions` 与手册；有他人排队时 MCP 允许累计 `2h` 收尾加时并自动顺延排队者 `queue_ttl`，超限需人类在 Web 面板填理由确认；新增疑似空转（≥30m 且 0 进程）标黄提醒、Web 面板忙时排队开关/队列展示，以及留言板主题回复与级联删除。
