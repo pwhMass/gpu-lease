@@ -12,7 +12,7 @@
 | `gpu-lease-agent` | 各 GPU 节点 | Pull-only 守护进程：采集 `nvidia-smi`、同步租约、调谐 `user-<UID>.slice`、容器感知安全清场，以及可选 Docker GPU 门禁代理 |
 | `gpu-lease-ctl` | 控制面 / 本地 | 管理员 CLI：建用户/改 Key、绑定跨机用户名、查概览/历史、手动推进状态机 `tick` |
 | `gpu-lease-wait` | GPU 节点 / 远程主机 | 给 AI Agent / 脚本使用的阻塞式监听工具（支持本机 `/run/gpu-leases/<user>.json` 与远程 `GET /api/leases/:id/wait` 30s 长轮询，到期预警、宽限期、抢占或排队晋升时退出并输出决策 JSON） |
-| `idle-llm-runner` | GPU 节点（可选） | Spot 低优先级空闲推理 Runner：空闲自动借卡跑推理，有正常租约申请时优雅排空让卡 |
+| `idle-llm-runner` | GPU 节点（可选） | Spot 低优先级空闲推理 Runner：支持 `docker` / `sglang` / `vllm` 三种模式与空闲冷却期，空闲自动借卡跑推理，遇正常租约或 `SIGTERM` 时优雅摘流让卡 |
 
 ---
 
@@ -108,3 +108,16 @@
 ### 4. 已知边界（选型参考）
 1. 若普通成员在宿主机保留无限制 `sudo` 或直连 `/var/run/docker.sock`，仍可从操作系统层绕过管控；因此在不收回 `sudo` 的实验室环境中，定位为「透明治理 + 防误用」而非强硬多租户安全边界。
 2. Docker 门禁当前按 `gpu-lease.owner`（用户+节点+卡号）匹配归属，不绑定单条 `lease_id`；且目前仅拦截 `containers/create`，不拦截已停止容器的 `docker start/restart`（若被手动重启，会在下轮探测到 GPU 进程后再次被 `docker stop`）。
+
+---
+
+## 六、空闲推理 Spot Runner（`idle-llm-runner`，可选）
+
+`idle-llm-runner` 用于在 GPU 闲置时自动以 `spot` 优先级借卡提供推理服务，并在科研任务申请用卡或服务收到 `SIGTERM` 时第一时间让卡：
+
+- **三种引擎控制模式（`--engine-mode` / `IDLE_LLM_ENGINE_MODE`）**：
+  - `docker`（推荐）：通过 `docker start` 拉起目标容器（`--docker-container`）并轮询 `engine_url/v1/models` 直至就绪（`--ready-timeout-secs`，默认 `360` 秒）；让卡时执行 `docker stop -t 5` 彻底释放显存与 CUDA 进程。
+  - `sglang`：调用 SGLang 内存释放接口（`POST /resume_memory_occupation` / `POST /release_memory_occupation`）。
+  - `vllm`：调用 vLLM 休眠唤醒接口（`POST /wake_up` / `POST /sleep?level=1`）。
+- **空闲冷却期（`--idle-cooldown-secs` / `IDLE_LLM_COOLDOWN_SECS`）**：要求目标节点连续 `FREE` 满指定秒数（如 `300` 秒）后再申请 Spot 租约，避免误撞未登记批处理作业的短暂间隙；设为 `0` 则立即试探。
+- **外部网关钩子与优雅让卡**：就绪后调用 `--gateway-on-up-cmd` 上线；遇 `normal` 抢占、租约过期或 `SIGTERM` 退出时，依次执行 `--gateway-on-down-cmd` 摘流 → 停止/休眠引擎 → 释放 Spot 租约。

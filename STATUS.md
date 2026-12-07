@@ -1,6 +1,6 @@
 # STATUS.md — gpu-lease
 
-更新日期：2026-12-07
+更新日期：2026-12-08
 
 ## 当前状态
 - 核心功能完整：`gpu-lease-server`（中心控制面 / Web UI / REST / MCP / ForwardAuth）、`gpu-lease-agent`（Pull-only 节点守护进程，支持 `audit` 只读灰度与 `enforce` cgroups 隔离）、`idle-llm-runner`（空闲推理 Spot Runner）、`gpu-lease-ctl` 与 `gpu-lease-wait`。
@@ -9,6 +9,7 @@
 - 文档结构清晰：`README.md`（极简入口）+ `docs/user-guide.md`（MCP 置顶 + 排队策略 + Web 面板）+ `docs/install.md`（简单安装手册）+ `docs/features.md`（详细功能手册），全量脱敏。
 
 ## 最近变更
+- 2026-12-08：补齐 `idle-llm-runner` 三引擎模式、空闲冷却与优雅让卡的 `docs/features.md` / `docs/install.md` 文档同步；全量 `cargo test --locked` 通过，并复核脱敏后同步 `public-release` 推送远端。
 - 2026-12-07：升级 `idle-llm-runner` 支持 `docker` / `sglang` / `vllm` 三种引擎模式、空闲冷却期（`--idle-cooldown-secs`）、`SIGTERM` 优雅让卡与启动状态文件同步竞态修复，已在 RTX PRO 6000 节点启用 `idle-llm-runner.service` 托管 Qwen4-35B 容器（Docker 模式 + 5 分钟空闲冷却）。
 - 2026-12-07：短租约 `EXPIRING_SOON` 阈值改为 `min(15m, duration/3)` 避免短租约刚建即触发快到期，`/api/leases/:id/wait` 新增 `ignore_status` 参数支持忽略已处理告警继续阻塞，并将 MCP `instructions` 细化为按场景自动二选一的默认路由（`QUEUED`/`SPOT`/无定时器默认 `curl -sSN`，`NORMAL` 长租约默认宿主定时器）。
 - 2026-12-07：新增免本地工具 `watch_url` + 流式阻塞订阅：`resource_request` / `resource_renew` 返回单租约只读 HMAC 签名 `watch_url`（排队自动附带 `was_queued=true`），`GET /api/leases/:id/wait` 支持 `watch_token` 鉴权及 `mode=stream`（25s 空白保活，事件触发输出合法 JSON 并退出，支持单行 `curl -sSN "${watch_url}&mode=stream"`）；同步更新 MCP `instructions`、工具描述与全套文档。
@@ -26,5 +27,5 @@
 - `enforce` 模式暂缓全量推广：部分节点为 Ubuntu 20.04 + systemd 245（hybrid cgroups），待评估统一 cgroups v2 或 v1 适配并补齐 Agent 重启持久化/UUID 映射后再灰度。
 
 ## 下一步
-1. 由主控复核脱敏与测试后，将最新 `main` 变更干净同步至 `public-release` 分支推送。
-2. 按需在 `gpu-lease-agent` 侧上线可配置豁免与 `user-0.slice` 模板（当前仍保持 `audit` 模式）。
+1. 按需在 `gpu-lease-agent` 侧上线可配置豁免与 `user-0.slice` 模板（当前仍保持 `audit` 模式）。
+2. 评估 Ubuntu 20.04 + systemd 245 节点 cgroups 适配与 Agent 重启持久化/UUID 映射后再推进 `enforce` 灰度。

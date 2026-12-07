@@ -17,7 +17,7 @@ cargo build --release
 
 产物位于 `target/release/`（或 `target/x86_64-unknown-linux-musl/release/`）：
 - 控制面需要：`gpu-lease-server`、`gpu-lease-ctl`
-- GPU 节点需要：`gpu-lease-agent`（可选：`gpu-lease-wait`）
+- GPU 节点需要：`gpu-lease-agent`（可选：`gpu-lease-wait`、`idle-llm-runner`）
 
 ---
 
@@ -110,3 +110,6 @@ sudo systemctl enable --now gpu-lease-agent.service
   2. 将 `/etc/gpu-lease/agent.env` 中 `GPU_LEASE_MODE` 改为 `enforce` 并重启 `gpu-lease-agent`。
   3. 若同时启用 Docker GPU 门禁，配置 `GPU_LEASE_DOCKER_GUARD_SOCKET=/run/gpu-lease-docker.sock` 并将用户环境指向 `export DOCKER_HOST=unix:///run/gpu-lease-docker.sock`。
   4. **紧急回滚**：把 `GPU_LEASE_MODE` 改回 `audit`、删除 `/etc/systemd/system/user-.slice.d/gpu-lockdown.conf`、`systemctl daemon-reload && systemctl restart gpu-lease-agent`。
+- **按需启用空闲推理 Spot Runner（`idle-llm-runner`）**：
+  1. 复制 `idle-llm-runner` 到 `/usr/local/bin/`，参考 `deploy/env/idle-llm.env.example` 创建 `/etc/gpu-lease/idle-llm.env`（配置 `IDLE_LLM_ENGINE_MODE=docker|sglang|vllm`、`IDLE_LLM_DOCKER_CONTAINER`、`IDLE_LLM_COOLDOWN_SECS`、`IDLE_LLM_READY_TIMEOUT_SECS` 及网关钩子）。
+  2. 安装并启用 `deploy/systemd/idle-llm-runner.service`（`docker` 模式需要 `SupplementaryGroups=docker`）。
