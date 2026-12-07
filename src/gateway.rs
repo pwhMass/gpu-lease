@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -10,11 +11,13 @@ use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::Notify;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::model::{
-    NodeSyncRequest, NodeSyncResponse, Priority, RequestParams, ShareMode, UserRecord,
+    ActionPayload, LeaseStatus, NodeSyncRequest, NodeSyncResponse, Priority, RequestParams,
+    ShareMode, UserRecord,
 };
 use crate::store::{
     LeaseStore, MAX_LEASE_DURATION_SECS, MAX_QUEUE_TTL_SECS, MAX_TASK_NAME_CHARS,
@@ -23,13 +26,19 @@ use crate::store::{
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Mutex<LeaseStore>>,
+    pub lease_events: Arc<Notify>,
 }
 
 impl AppState {
     pub fn new(store: LeaseStore) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
+            lease_events: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn notify_lease_change(&self) {
+        self.lease_events.notify_waiters();
     }
 }
 
@@ -44,6 +53,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/overview", get(api_overview))
         .route("/api/leases/history", get(api_lease_history))
         .route("/api/leases/request", post(api_request_lease))
+        .route("/api/leases/:id/wait", get(api_wait_lease))
         .route("/api/leases/:id/renew", post(api_renew_lease))
         .route("/api/leases/:id/release", post(api_release_lease))
         // 服务优化留言板 API
@@ -490,7 +500,12 @@ async fn api_request_lease(
         Utc::now(),
     );
     match res {
-        Ok(outcome) => Json(outcome).into_response(),
+        Ok(outcome) => {
+            if outcome.granted || outcome.queued || !outcome.preempted_lease_ids.is_empty() {
+                state.notify_lease_change();
+            }
+            Json(outcome).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
@@ -546,7 +561,10 @@ async fn api_renew_lease(
         )
     };
     match res {
-        Ok(outcome) => Json(outcome).into_response(),
+        Ok(outcome) => {
+            state.notify_lease_change();
+            Json(outcome).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
@@ -649,6 +667,9 @@ async fn api_release_lease(
     }
     match store.release_lease_and_promote(&id, Utc::now()) {
         Ok((released, promoted)) => {
+            if released || !promoted.is_empty() {
+                state.notify_lease_change();
+            }
             let mut body = json!({"lease_id": id, "released": released});
             if !promoted.is_empty() {
                 body["promoted_lease_ids"] = json!(promoted
@@ -659,6 +680,99 @@ async fn api_release_lease(
             Json(body).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WaitLeaseQuery {
+    /// 单次长轮询超时秒数（默认 30，限制 1..=60）
+    timeout: Option<u64>,
+    /// 客户端若先前观察到该租约处于 QUEUED，续挂时传 true 以便晋升为 ACTIVE 时立即唤醒
+    #[serde(default)]
+    was_queued: bool,
+}
+
+async fn api_wait_lease(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<WaitLeaseQuery>,
+) -> Response {
+    let user = match authenticate(&state, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let timeout_secs = query.timeout.unwrap_or(30).clamp(1, 60);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let mut seen_queued = query.was_queued;
+
+    loop {
+        let notified = state.lease_events.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let step = {
+            let store = state.store.lock().expect("lock store");
+            let now = Utc::now();
+            match store.get_lease(&id) {
+                Ok(None) => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"error": format!("lease '{}' not found", id)})),
+                    )
+                        .into_response();
+                }
+                Ok(Some(lease)) => {
+                    if lease.platform_user != user.platform_user && !user.is_admin {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({"error": "not lease owner"})),
+                        )
+                            .into_response();
+                    }
+                    if lease.status.requires_agent_attention() {
+                        let can_renew = store.can_renew_lease(&lease, now).unwrap_or(false);
+                        Some(ActionPayload::from_lease(&lease, now, can_renew))
+                    } else if seen_queued && lease.status == LeaseStatus::Active {
+                        let can_renew = store.can_renew_lease(&lease, now).unwrap_or(true);
+                        let mut payload = ActionPayload::from_lease(&lease, now, can_renew);
+                        payload.next_actions = vec![
+                            "Queued request promoted to ACTIVE; you can start your workload now"
+                                .into(),
+                        ];
+                        Some(payload)
+                    } else {
+                        if lease.status == LeaseStatus::Queued {
+                            seen_queued = true;
+                        }
+                        None
+                    }
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": e.to_string()})),
+                    )
+                        .into_response();
+                }
+            }
+        };
+
+        if let Some(payload) = step {
+            return Json(payload).into_response();
+        }
+
+        let last_status = if seen_queued { "QUEUED" } else { "ACTIVE" };
+        tokio::select! {
+            _ = notified.as_mut() => continue,
+            _ = tokio::time::sleep_until(deadline) => {
+                return (
+                    StatusCode::NO_CONTENT,
+                    [("X-Lease-Status", last_status)],
+                )
+                    .into_response();
+            }
+        }
     }
 }
 
@@ -747,7 +861,7 @@ Lab GPU & resource lease scheduler (gpu-lease). Follow this workflow:
 2. Request before use: call `resource_request` before running any GPU job. `share_mode` defaults to `\"exclusive\"` (whole-GPU ownership — just omit `share_mode` for normal use); only pass optional `share_mode=\"shared\"` with `vram_gb` when explicitly co-sharing a GPU for light debugging or small inference. Use `priority=\"normal\"` for regular jobs or `\"spot\"` for preemptible idle jobs. Pass a stable `idempotency_key` when retrying.
 3. Targeting: filter by GPU model with `label_selector` (e.g. `{\"model\": \"RTX PRO 6000\"}`) or pin exact GPUs with `preferred_node` + `resource_ids`.
 4. Wait queue: if matching GPUs are busy, set `wait_if_busy=true` (optional `queue_ttl_hours`, default 6h, max 24h, auto-cleans abandoned queues) to enter the FIFO queue. A queued response returns `granted=false` with `queued=true` (`lease.status=\"QUEUED\"`), so check `queued` or `lease.status` rather than only `granted`. Waiting caps another user's holder renewals to a 2h finishing budget (auto-extending waiters' queue TTL when used) and auto-promotes on release; check status via `resource_overview` or cancel via `resource_release(lease_id)`.
-5. Background watcher (`gpu-lease-wait`) & lifecycle: when running on the GPU node where `/run/gpu-leases/$USER.json` is maintained (both `audit` and `enforce` modes), you can run `gpu-lease-wait --lease-file \"/run/gpu-leases/${USER}.json\" --lease-id \"<lease_id>\"` as a background shell command instead of polling — it blocks until `EXPIRING_SOON`, `GRACE_PERIOD`, `PREEMPTED`, or `RELEASED`, then prints actionable JSON (`can_renew`, `remaining_seconds`, `next_actions`) and exits. Extend active leases before expiry with `resource_renew` (free when nobody is waiting; up to 2h cumulative finishing extension with optional `reason` when another user is queued), and always call `resource_release(lease_id)` immediately when done (remote MCP users without local access to the GPU node can manage renewals/releases directly via MCP tools).";
+5. Background watcher (`gpu-lease-wait`) & lifecycle: instead of polling, run `gpu-lease-wait` as a background shell command — on a GPU node (both `audit` and `enforce` modes) use `gpu-lease-wait --lease-file \"/run/gpu-leases/${USER}.json\" --lease-id \"<lease_id>\"`, or from a remote host use HTTP long-polling `gpu-lease-wait --server \"<SERVER_URL>\" --token-file \"<TOKEN_FILE>\" --lease-id \"<lease_id>\"` (also supports `GPU_LEASE_SERVER` / `GPU_LEASE_TOKEN` env vars). It blocks silently until `EXPIRING_SOON`, `GRACE_PERIOD`, `PREEMPTED`, `RELEASED` (or until a `QUEUED` lease promotes to `ACTIVE`), then prints actionable JSON (`can_renew`, `remaining_seconds`, `next_actions`) and exits. Extend active leases before expiry with `resource_renew` (free when nobody is waiting; up to 2h cumulative finishing extension with optional `reason` when another user is queued), and always call `resource_release(lease_id)` immediately when done.";
 
 async fn mcp_handler(
     State(state): State<AppState>,
@@ -1069,7 +1183,12 @@ fn handle_mcp_tool_call(
                 },
                 Utc::now(),
             ) {
-                Ok(out) => serde_json::to_value(out).unwrap_or(Value::Null),
+                Ok(out) => {
+                    if out.granted || out.queued || !out.preempted_lease_ids.is_empty() {
+                        state.notify_lease_change();
+                    }
+                    serde_json::to_value(out).unwrap_or(Value::Null)
+                }
                 Err(e) => json!({"granted": false, "error": e.to_string()}),
             }
         }
@@ -1103,7 +1222,10 @@ fn handle_mcp_tool_call(
                 args.reason.as_deref(),
                 Utc::now(),
             ) {
-                Ok(outcome) => serde_json::to_value(outcome).unwrap_or(Value::Null),
+                Ok(outcome) => {
+                    state.notify_lease_change();
+                    serde_json::to_value(outcome).unwrap_or(Value::Null)
+                }
                 Err(e) => json!({"renewed": false, "error": e.to_string()}),
             }
         }
@@ -1113,6 +1235,9 @@ fn handle_mcp_tool_call(
             check_mcp_lease_owner(&store, user, &args.lease_id)?;
             match store.release_lease_and_promote(&args.lease_id, Utc::now()) {
                 Ok((released, promoted)) => {
+                    if released || !promoted.is_empty() {
+                        state.notify_lease_change();
+                    }
                     let mut out = json!({
                         "lease_id": args.lease_id,
                         "released": released,
@@ -1243,5 +1368,204 @@ mod tests {
         let text = v["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains(r#""granted": true"#));
         assert!(text.contains(r#""platform_user": "zhangsan""#));
+    }
+
+    #[tokio::test]
+    async fn test_lease_wait_long_poll_and_queue_promotion() {
+        let store = LeaseStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        store
+            .upsert_user("alice", "sk-alice", false, 4, None, now)
+            .unwrap();
+        store
+            .upsert_user("bob", "sk-bob", false, 4, None, now)
+            .unwrap();
+        store
+            .upsert_resource(&Resource {
+                node: "node-1".into(),
+                kind: "gpu".into(),
+                resource_id: "0".into(),
+                topo_group: "sw0".into(),
+                labels: BTreeMap::from([("vram_gb".into(), "16".into())]),
+            })
+            .unwrap();
+
+        let state = AppState::new(store);
+        let app = build_router(state.clone());
+
+        // 1. Alice gets exclusive lease
+        let req_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/leases/request")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer sk-alice")
+                    .body(Body::from(
+                        json!({"kind":"gpu","count":1,"hours":1.0,"task_name":"a"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(req_a.status(), StatusCode::OK);
+        let a_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(req_a.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let lease_a = a_json["lease"]["lease_id"].as_str().unwrap().to_string();
+
+        // 2. Bob cannot wait on Alice's lease -> 403
+        let forb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/leases/{lease_a}/wait?timeout=1"))
+                    .header("authorization", "Bearer sk-bob")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forb.status(), StatusCode::FORBIDDEN);
+
+        // 3. Unknown lease -> 404
+        let not_found = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/leases/ls_missing/wait?timeout=1")
+                    .header("authorization", "Bearer sk-alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        // 4. Active lease wait with timeout=1 -> 204 No Content + X-Lease-Status: ACTIVE
+        let poll_active = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/leases/{lease_a}/wait?timeout=1"))
+                    .header("authorization", "Bearer sk-alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(poll_active.status(), StatusCode::NO_CONTENT);
+        assert_eq!(poll_active.headers().get("X-Lease-Status").unwrap(), "ACTIVE");
+
+        // 5. Bob enters FIFO queue behind Alice
+        let req_b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/leases/request")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer sk-bob")
+                    .body(Body::from(
+                        json!({"kind":"gpu","count":1,"hours":1.0,"wait_if_busy":true}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let b_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(req_b.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b_json["queued"], true);
+        let lease_b = b_json["lease"]["lease_id"].as_str().unwrap().to_string();
+
+        // 6. Spawn Bob's long-poll wait AND Alice's long-poll wait concurrently; release Alice after 100ms
+        let app_wait_a = app.clone();
+        let la_clone = lease_a.clone();
+        let wait_a_task = tokio::spawn(async move {
+            app_wait_a
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/leases/{la_clone}/wait?timeout=10"))
+                        .header("authorization", "Bearer sk-alice")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        let app_wait_b = app.clone();
+        let lb_clone = lease_b.clone();
+        let wait_b_task = tokio::spawn(async move {
+            app_wait_b
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/leases/{lb_clone}/wait?timeout=10"))
+                        .header("authorization", "Bearer sk-bob")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let rel = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/leases/{lease_a}/release"))
+                    .header("authorization", "Bearer sk-alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rel.status(), StatusCode::OK);
+
+        // Both waiters wake immediately via Notify!
+        let resp_a = tokio::time::timeout(Duration::from_secs(3), wait_a_task)
+            .await
+            .expect("alice wait should wake immediately")
+            .unwrap();
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        let body_a: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp_a.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body_a["event"], "RELEASED");
+
+        let resp_b = tokio::time::timeout(Duration::from_secs(3), wait_b_task)
+            .await
+            .expect("bob wait should wake immediately on promotion")
+            .unwrap();
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let body_b: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp_b.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body_b["event"], "ACTIVE");
+        assert!(body_b["next_actions"][0]
+            .as_str()
+            .unwrap()
+            .contains("promoted"));
     }
 }

@@ -755,6 +755,29 @@ impl LeaseStore {
             .map_err(Into::into)
     }
 
+    /// 权威判定某条租约当前是否允许继续通过常规/MCP 路径续租
+    pub fn can_renew_lease(&self, lease: &Lease, now: DateTime<Utc>) -> Result<bool> {
+        if !matches!(
+            lease.status,
+            LeaseStatus::Active | LeaseStatus::ExpiringSoon | LeaseStatus::GracePeriod
+        ) {
+            return Ok(false);
+        }
+        if !self.has_waiting_queue_for_lease(lease, now)? {
+            return Ok(true);
+        }
+        let contested_secs: i64 = self
+            .conn
+            .query_row(
+                "SELECT contested_renew_secs FROM leases WHERE lease_id = ?1",
+                params![lease.lease_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        Ok(contested_secs < MAX_CONTESTED_RENEW_SECS)
+    }
+
     /// 申请通用资源租约：支持幂等 key、Label 过滤、拓扑亲和分配及高优抢占 Spot
     pub fn request_lease(
         &mut self,

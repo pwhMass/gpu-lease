@@ -42,14 +42,16 @@ async fn main() -> Result<()> {
 
     // 后台定时推进租约状态机（ExpiringSoon / GracePeriod / Released）
     let tick_store = state.store.clone();
+    let tick_notify = state.lease_events.clone();
     let tick_interval = Duration::from_secs(cli.tick_secs.max(1));
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(tick_interval);
         loop {
             ticker.tick().await;
             let now = Utc::now();
-            if let Ok(guard) = tick_store.lock() {
+            let transitioned = if let Ok(guard) = tick_store.lock() {
                 if let Ok(moved) = guard.tick(now) {
+                    let changed = !moved.is_empty();
                     for l in moved {
                         info!(
                             lease_id = %l.lease_id,
@@ -58,7 +60,15 @@ async fn main() -> Result<()> {
                             "lease transitioned"
                         );
                     }
+                    changed
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            if transitioned {
+                tick_notify.notify_waiters();
             }
         }
     });

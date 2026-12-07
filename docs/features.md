@@ -11,7 +11,7 @@
 | `gpu-lease-server` | 中心控制面 | 内置 SQLite（WAL），提供 Web 面板、REST API、MCP Streamable HTTP（`/mcp`）与 ForwardAuth |
 | `gpu-lease-agent` | 各 GPU 节点 | Pull-only 守护进程：采集 `nvidia-smi`、同步租约、调谐 `user-<UID>.slice`、容器感知安全清场，以及可选 Docker GPU 门禁代理 |
 | `gpu-lease-ctl` | 控制面 / 本地 | 管理员 CLI：建用户/改 Key、绑定跨机用户名、查概览/历史、手动推进状态机 `tick` |
-| `gpu-lease-wait` | GPU 节点 | 给 AI Agent / 脚使用的阻塞式监听工具（监听 `/run/gpu-leases/<user>.json`，到期预警或宽限期时退出并输出决策 JSON） |
+| `gpu-lease-wait` | GPU 节点 / 远程主机 | 给 AI Agent / 脚本使用的阻塞式监听工具（支持本机 `/run/gpu-leases/<user>.json` 与远程 `GET /api/leases/:id/wait` 30s 长轮询，到期预警、宽限期、抢占或排队晋升时退出并输出决策 JSON） |
 | `idle-llm-runner` | GPU 节点（可选） | Spot 低优先级空闲推理 Runner：空闲自动借卡跑推理，有正常租约申请时优雅排空让卡 |
 
 ---
@@ -68,6 +68,7 @@
 |---|---|
 | `GET /api/overview?kind=gpu` | 获取节点、GPU 遥测、活跃租约、排队队列与疑似空转 ID |
 | `POST /api/leases/request` | 申请租约 / 开启 `wait_if_busy` 排队 |
+| `GET /api/leases/:id/wait?timeout=30` | 30s HTTP 长轮询等待租约事件（`EXPIRING_SOON`/`GRACE_PERIOD`/`PREEMPTED`/`RELEASED` 或排队晋升 `ACTIVE`） |
 | `POST /api/leases/:id/renew` | 续租或缩短（`add_hours` 正数延长、负数缩短；支持 `reason` 与 `confirm_override`） |
 | `POST /api/leases/:id/release` | 释放租约或取消排队 |
 | `GET /api/leases/history` | 查询历史租约（支持 `user`、`node`、`kind`、`limit`） |

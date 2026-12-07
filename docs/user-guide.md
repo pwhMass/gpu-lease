@@ -74,15 +74,19 @@ claude mcp add --transport http gpu-lease http://<控制面地址>:8787/mcp \
 
 ### 5. 后台等待小工具（`gpu-lease-wait`）
 
-当 Agent 直接在 GPU 节点本机跑长训练时（`audit` 和 `enforce` 模式均支持），不需要定时轮询 MCP，可在拿到 `lease_id` 后把内置等待小工具挂到后台运行：
+跑长训练或排队等卡时，不需要定时轮询 MCP，可在拿到 `lease_id` 后把内置等待小工具挂到后台运行（支持 **GPU 节点本机** 与 **远程长轮询** 两种模式）：
 
 ```bash
+# 方式 1：GPU 节点本机（audit / enforce 模式均支持）
 gpu-lease-wait --lease-file "/run/gpu-leases/${USER}.json" --lease-id "<lease_id>"
+
+# 方式 2：远程主机（30s HTTP 长轮询，秒级响应抢占/到期/排队晋升）
+gpu-lease-wait --server "http://<控制面地址>:8787" --token-file "/path/to/token" --lease-id "<lease_id>"
 ```
 
 - **零 Token 静默阻塞**：平时不输出任何日志，不消耗 Agent 上下文。
-- **事件唤醒**：当租约进入 `EXPIRING_SOON`（临近到期）、`GRACE_PERIOD`（宽限期）、`PREEMPTED`（被高优先级抢占）或 `RELEASED`（已释放）时自动打印结构化决策 JSON（含 `can_renew`、`remaining_seconds`、`next_actions`）并退出，唤醒 Agent 做续租（`resource_renew`）或保存 checkpoint 后释放（`resource_release`）。
-- **使用说明**：该工具已写入 MCP 服务初始化指引（`instructions`）以及 `resource_request` 返回的 `next_actions` 中。若你的 Agent 在远程电脑上通过 MCP 连入（无法直接读 GPU 节点本地 `/run/gpu-leases/$USER.json`），直接通过 MCP 调用 `resource_renew` / `resource_release` 即可。
+- **事件唤醒**：当租约进入 `EXPIRING_SOON`（临近到期）、`GRACE_PERIOD`（宽限期）、`PREEMPTED`（被高优先级抢占）、`RELEASED`（已释放），或**排队请求晋升为 `ACTIVE`** 时自动打印结构化决策 JSON（含 `can_renew`、`remaining_seconds`、`next_actions`）并退出，唤醒 Agent 做续租（`resource_renew`）、开跑任务或保存 checkpoint 后释放（`resource_release`）。
+- **使用说明**：两种模式均已写入 MCP 服务初始化指引（`instructions`）；远程模式也支持环境变量 `GPU_LEASE_SERVER` / `GPU_LEASE_TOKEN` / `GPU_LEASE_TOKEN_FILE`（`.env` 文件可配合 `--token-key` 指定键名）。
 
 ### 6. 推荐：把用卡规范贴进 `AGENTS.md` / `CLAUDE.md`
 
@@ -92,7 +96,7 @@ gpu-lease-wait --lease-file "/run/gpu-leases/${USER}.json" --lease-id "<lease_id
 ## 实验室 GPU 使用规范（gpu-lease MCP）
 1. 先看全局再申请：跑任何 GPU 任务前，先调用 `resource_overview(kind="gpu")` 查看各节点显卡型号、显存占用与 `UNREGISTERED_BUSY` 告警，避免撞上未登记进程。
 2. 先申请再用卡：调用 `resource_request` 登记租约（默认 `share_mode="exclusive"` 整卡独占，直接省略即可；仅在明确需要多人拼卡时可选 `share_mode="shared"` 并填 `vram_gb`；全忙时可设 `wait_if_busy=true` 排队）。
-3. 可选后台监听：若在 GPU 节点本机跑长任务，可后台运行 `gpu-lease-wait --lease-file "/run/gpu-leases/${USER}.json" --lease-id "<lease_id>"`，退出时按输出 JSON 决定续租或保存 checkpoint。
+3. 可选后台监听：跑长任务或排队等卡时，可后台运行 `gpu-lease-wait --lease-file "/run/gpu-leases/${USER}.json" --lease-id "<lease_id>"`（节点本机）或 `gpu-lease-wait --server "<SERVER_URL>" --token-file "<TOKEN_FILE>" --lease-id "<lease_id>"`（远程长轮询），退出时按输出 JSON 决定开跑、续租或保存 checkpoint。
 4. 跑完即释放：实验结束、失败退出或放弃排队时，第一时间调用 `resource_release(lease_id)`；超时前可调 `resource_renew` 续租（有人排队时最多累计收尾加时 2 小时，可填 `reason`；超限请保存 checkpoint 释放，或由人类去 Web 面板填理由协调）。
 ```
 
