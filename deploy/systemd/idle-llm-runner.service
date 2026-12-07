@@ -15,7 +15,7 @@ ExecStart=/usr/local/bin/idle-llm-runner \
   --gpu-count ${IDLE_LLM_GPU_COUNT} \
   --lease-file /run/gpu-leases/idle-llm.json \
   --engine-mode ${IDLE_LLM_ENGINE_MODE} \
-  --docker-container ${IDLE_LLM_DOCKER_CONTAINER} \
+  --docker-container "${IDLE_LLM_DOCKER_CONTAINER}" \
   --engine-url ${SGLANG_ENGINE_URL} \
   --ready-timeout-secs ${IDLE_LLM_READY_TIMEOUT_SECS} \
   --idle-cooldown-secs ${IDLE_LLM_COOLDOWN_SECS} \
