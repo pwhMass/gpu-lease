@@ -298,13 +298,16 @@ async fn api_node_sync(
         }
     }
 
-    if let Err(e) = store.tick(now) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": format!("lease tick failed: {e}")})),
-        )
-            .into_response();
-    }
+    let moved = match store.tick(now) {
+        Ok(moved) => moved,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("lease tick failed: {e}")})),
+            )
+                .into_response();
+        }
+    };
 
     let all_active = match store.list_active_leases() {
         Ok(list) => list,
@@ -329,6 +332,10 @@ async fn api_node_sync(
                 .unwrap_or_else(|_| lease.platform_user.clone());
             linux_user_map.insert(lease.platform_user.clone(), mapped);
         }
+    }
+    drop(store);
+    if !moved.is_empty() {
+        state.notify_lease_change();
     }
 
     Json(NodeSyncResponse {
@@ -2274,5 +2281,134 @@ mod tests {
             .unwrap();
         let ign_json: Value = serde_json::from_slice(&ign_bytes).unwrap();
         assert_eq!(ign_json["event"], "RELEASED");
+    }
+
+    #[tokio::test]
+    async fn test_node_sync_notifies_waiters_when_tick_transitions_leases() {
+        let mut store = LeaseStore::open_in_memory().unwrap();
+        let past = Utc::now() - chrono::Duration::hours(2);
+        store
+            .upsert_user("admin", "sk-admin", true, 4, None, past)
+            .unwrap();
+        store
+            .upsert_user("alice", "sk-alice", false, 4, None, past)
+            .unwrap();
+        store
+            .upsert_user("bob", "sk-bob", false, 4, None, past)
+            .unwrap();
+        store
+            .upsert_resource(&Resource {
+                node: "node-1".into(),
+                kind: "gpu".into(),
+                resource_id: "0".into(),
+                labels: BTreeMap::from([("vram_gb".into(), "48".into())]),
+                topo_group: "sw0".into(),
+            })
+            .unwrap();
+        store.record_node_heartbeat("node-1", past).unwrap();
+
+        // Alice gets a 1h lease starting 2h ago (so by Utc::now() its grace period has elapsed)
+        let a_out = store
+            .request_lease(
+                &RequestParams {
+                    platform_user: "alice".into(),
+                    kind: "gpu".into(),
+                    count: 1,
+                    duration_secs: 3600,
+                    priority: Priority::Normal,
+                    task_name: "expired-job".into(),
+                    label_selector: BTreeMap::new(),
+                    preferred_node: Some("node-1".into()),
+                    resource_ids: None,
+                    share_mode: ShareMode::Exclusive,
+                    vram_gb: None,
+                    idempotency_key: None,
+                    wait_if_busy: false,
+                    queue_ttl_secs: None,
+                },
+                past,
+            )
+            .unwrap();
+        assert!(a_out.granted);
+
+        // Bob queues behind Alice (queue TTL 6h so still valid at Utc::now())
+        let b_out = store
+            .request_lease(
+                &RequestParams {
+                    platform_user: "bob".into(),
+                    kind: "gpu".into(),
+                    count: 1,
+                    duration_secs: 3600,
+                    priority: Priority::Normal,
+                    task_name: "queued-job".into(),
+                    label_selector: BTreeMap::new(),
+                    preferred_node: Some("node-1".into()),
+                    resource_ids: None,
+                    share_mode: ShareMode::Exclusive,
+                    vram_gb: None,
+                    idempotency_key: None,
+                    wait_if_busy: true,
+                    queue_ttl_secs: Some(6 * 3600),
+                },
+                past + chrono::Duration::seconds(5),
+            )
+            .unwrap();
+        assert!(b_out.queued);
+        let lease_b = b_out.lease.unwrap().lease_id;
+
+        let state = AppState::new(store);
+        let app = build_router(state.clone());
+
+        // Start Bob's long-poll wait BEFORE api_node_sync runs tick()
+        let app_wait = app.clone();
+        let wait_uri = format!("/api/leases/{lease_b}/wait?timeout=15&was_queued=true");
+        let wait_task = tokio::spawn(async move {
+            app_wait
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(wait_uri)
+                        .header("authorization", "Bearer sk-bob")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Trigger api_node_sync: store.tick(now) releases Alice and promotes Bob, and MUST notify waiters
+        let sync_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/node/sync")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer sk-admin")
+                    .body(Body::from(
+                        json!({"node": "node-1", "resources": []}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sync_resp.status(), StatusCode::OK);
+
+        // Waiter must wake up immediately (< 3s, well before 15s long-poll timeout)
+        let resp_b = tokio::time::timeout(Duration::from_secs(3), wait_task)
+            .await
+            .expect("api_node_sync should notify waiting long-pollers")
+            .unwrap();
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let body_b: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp_b.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body_b["event"], "ACTIVE");
+        assert_eq!(body_b["lease_id"], lease_b);
     }
 }

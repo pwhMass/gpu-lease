@@ -588,14 +588,24 @@ impl LeaseStore {
     ) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT lease_id, platform_user, kind, node, resource_ids_json, expires_at, queue_params_json
+            SELECT lease_id, platform_user, kind, node, resource_ids_json, expires_at, queue_params_json, share_mode, vram_gb
             FROM leases
             WHERE status = 'QUEUED'
             ORDER BY created_at ASC, rowid ASC
             "#,
         )?;
-        let queued_rows: Vec<(String, String, String, String, String, String, Option<String>)> =
-            stmt.query_map([], |r| {
+        let queued_rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            Option<i64>,
+        )> = stmt
+            .query_map([], |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
@@ -604,6 +614,8 @@ impl LeaseStore {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -620,7 +632,18 @@ impl LeaseStore {
             .collect();
 
         let mut matched = Vec::new();
-        for (q_id, q_user, q_kind, q_node, q_rids_json, q_exp_str, q_params_json) in queued_rows {
+        for (
+            q_id,
+            q_user,
+            q_kind,
+            q_node,
+            q_rids_json,
+            q_exp_str,
+            q_params_json,
+            q_share_mode_str,
+            q_vram_i64,
+        ) in queued_rows
+        {
             if q_user == lease.platform_user || q_kind != lease.kind {
                 continue;
             }
@@ -654,6 +677,24 @@ impl LeaseStore {
                         continue;
                     }
                 }
+                if params.share_mode == ShareMode::Shared && params.vram_gb.is_some() {
+                    let any_vram_fit = lease.resource_ids.iter().any(|rid| {
+                        if let Some(wanted_ids) =
+                            params.resource_ids.as_ref().filter(|v| !v.is_empty())
+                        {
+                            if !wanted_ids.contains(rid) {
+                                return false;
+                            }
+                        }
+                        node_resources.get(rid).is_some_and(|res| {
+                            labels_match(&res.labels, &params.label_selector)
+                                && resource_can_fit_vram(res, params.share_mode, params.vram_gb)
+                        })
+                    });
+                    if !any_vram_fit {
+                        continue;
+                    }
+                }
                 matched.push(q_id);
             } else {
                 if !q_node.is_empty() && q_node != lease.node {
@@ -662,6 +703,22 @@ impl LeaseStore {
                 let q_rids: Vec<String> = serde_json::from_str(&q_rids_json).unwrap_or_default();
                 if !q_rids.is_empty() && !q_rids.iter().any(|id| lease.resource_ids.contains(id)) {
                     continue;
+                }
+                let q_share_mode =
+                    ShareMode::parse(&q_share_mode_str).unwrap_or(ShareMode::Exclusive);
+                let q_vram_gb = q_vram_i64.and_then(|v| u32::try_from(v).ok());
+                if q_share_mode == ShareMode::Shared && q_vram_gb.is_some() {
+                    let any_vram_fit = lease.resource_ids.iter().any(|rid| {
+                        if !q_rids.is_empty() && !q_rids.contains(rid) {
+                            return false;
+                        }
+                        node_resources
+                            .get(rid)
+                            .is_some_and(|res| resource_can_fit_vram(res, q_share_mode, q_vram_gb))
+                    });
+                    if !any_vram_fit {
+                        continue;
+                    }
                 }
                 matched.push(q_id);
             }
@@ -1174,6 +1231,42 @@ impl LeaseStore {
                                 .into(),
                         ],
                     });
+                }
+                if req.share_mode == ShareMode::Shared && req.vram_gb.is_some() {
+                    let has_vram_capacity = if let Some(explicit_ids) =
+                        req.resource_ids.as_ref().filter(|v| !v.is_empty())
+                    {
+                        req.preferred_node
+                            .as_ref()
+                            .and_then(|target| by_node.get(target))
+                            .is_some_and(|resources| {
+                                explicit_ids.iter().all(|rid| {
+                                    resources
+                                        .iter()
+                                        .find(|res| &res.resource_id == rid)
+                                        .is_some_and(|res| {
+                                            resource_can_fit_vram(res, req.share_mode, req.vram_gb)
+                                        })
+                                })
+                            })
+                    } else {
+                        by_node.values().any(|resources| {
+                            resources
+                                .iter()
+                                .filter(|res| {
+                                    resource_can_fit_vram(res, req.share_mode, req.vram_gb)
+                                })
+                                .count()
+                                >= req.count
+                        })
+                    };
+                    if !has_vram_capacity {
+                        return Err(anyhow!(
+                            "cannot queue: requested shared vram_gb ({} GB) exceeds capacity of matching '{}' resources",
+                            req.vram_gb.unwrap_or(0),
+                            req.kind
+                        ));
+                    }
                 }
 
                 let nanos = now.timestamp_nanos_opt().unwrap_or(0);
@@ -2075,8 +2168,9 @@ impl LeaseStore {
             SET status = 'ACTIVE',
                 node = ?2,
                 resource_ids_json = ?3,
-                expires_at = ?4,
-                grace_ends_at = ?5,
+                created_at = ?4,
+                expires_at = ?5,
+                grace_ends_at = ?6,
                 queue_params_json = NULL
             WHERE lease_id = ?1 AND status = 'QUEUED'
             "#,
@@ -2084,6 +2178,7 @@ impl LeaseStore {
                 lease_id,
                 node,
                 serde_json::to_string(&resource_ids)?,
+                now.to_rfc3339(),
                 expires_at.to_rfc3339(),
                 grace_ends_at.to_rfc3339(),
             ],
@@ -2218,6 +2313,19 @@ fn resource_total_vram_gb(res: &Resource) -> Option<u32> {
         .get("vram_gb")
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&v| v > 0)
+}
+
+fn resource_can_fit_vram(res: &Resource, share_mode: ShareMode, vram_gb: Option<u32>) -> bool {
+    if share_mode != ShareMode::Shared {
+        return true;
+    }
+    let Some(req_vram) = vram_gb else {
+        return true;
+    };
+    match resource_total_vram_gb(res) {
+        Some(total_vram) => u64::from(req_vram) <= u64::from(total_vram),
+        None => true,
+    }
 }
 
 /// 判定单个资源是否可容纳当前请求（独占互斥 / 共享显存预算与并发名额 / Spot 抢占）。
@@ -2637,5 +2745,260 @@ mod tests {
             .unwrap();
         assert!(!req.granted);
         assert!(req.message.contains("OFFLINE"));
+    }
+
+    #[test]
+    fn test_unsatisfiable_shared_vram_rejected_instead_of_queued_and_does_not_contest_smaller_gpu() {
+        let mut store = LeaseStore::open_in_memory().unwrap();
+        let t0 = Utc::now();
+        for (gid, vram) in [("0", "24"), ("1", "96")] {
+            store
+                .upsert_resource(&Resource {
+                    node: "node-mix".into(),
+                    kind: "gpu".into(),
+                    resource_id: gid.into(),
+                    labels: BTreeMap::from([("vram_gb".into(), vram.into())]),
+                    topo_group: "sw0".into(),
+                })
+                .unwrap();
+        }
+        store.record_node_heartbeat("node-mix", t0).unwrap();
+
+        // 1. Floating shared request exceeding all GPUs' VRAM must return Err instead of entering QUEUED
+        let err_floating = store.request_lease(
+            &RequestParams {
+                platform_user: "bob".into(),
+                kind: "gpu".into(),
+                count: 1,
+                duration_secs: 3600,
+                priority: Priority::Normal,
+                task_name: "too-big-float".into(),
+                label_selector: BTreeMap::new(),
+                preferred_node: Some("node-mix".into()),
+                resource_ids: None,
+                share_mode: ShareMode::Shared,
+                vram_gb: Some(120),
+                idempotency_key: None,
+                wait_if_busy: true,
+                queue_ttl_secs: None,
+            },
+            t0,
+        );
+        assert!(err_floating.is_err());
+        assert!(store.list_queued_leases().unwrap().is_empty());
+
+        // 2. Explicit pin to 24GB gpu#0 with vram_gb=48 must return Err instead of entering QUEUED
+        let err_pinned = store.request_lease(
+            &RequestParams {
+                platform_user: "bob".into(),
+                kind: "gpu".into(),
+                count: 1,
+                duration_secs: 3600,
+                priority: Priority::Normal,
+                task_name: "too-big-pin".into(),
+                label_selector: BTreeMap::new(),
+                preferred_node: Some("node-mix".into()),
+                resource_ids: Some(vec!["0".into()]),
+                share_mode: ShareMode::Shared,
+                vram_gb: Some(48),
+                idempotency_key: None,
+                wait_if_busy: true,
+                queue_ttl_secs: None,
+            },
+            t0,
+        );
+        assert!(err_pinned.is_err());
+        assert!(store.list_queued_leases().unwrap().is_empty());
+
+        // 3. Alice holds 24GB gpu#0, Charlie holds 96GB gpu#1.
+        //    Bob queues for floating shared 48GB -> valid (fits gpu#1), must NOT contest Alice's 24GB lease!
+        let alice = store
+            .request_lease(
+                &RequestParams {
+                    platform_user: "alice".into(),
+                    kind: "gpu".into(),
+                    count: 1,
+                    duration_secs: 3600,
+                    priority: Priority::Normal,
+                    task_name: "alice-24g".into(),
+                    label_selector: BTreeMap::new(),
+                    preferred_node: Some("node-mix".into()),
+                    resource_ids: Some(vec!["0".into()]),
+                    share_mode: ShareMode::Exclusive,
+                    vram_gb: None,
+                    idempotency_key: None,
+                    wait_if_busy: false,
+                    queue_ttl_secs: None,
+                },
+                t0,
+            )
+            .unwrap()
+            .lease
+            .unwrap();
+        let charlie = store
+            .request_lease(
+                &RequestParams {
+                    platform_user: "charlie".into(),
+                    kind: "gpu".into(),
+                    count: 1,
+                    duration_secs: 3600,
+                    priority: Priority::Normal,
+                    task_name: "charlie-96g".into(),
+                    label_selector: BTreeMap::new(),
+                    preferred_node: Some("node-mix".into()),
+                    resource_ids: Some(vec!["1".into()]),
+                    share_mode: ShareMode::Exclusive,
+                    vram_gb: None,
+                    idempotency_key: None,
+                    wait_if_busy: false,
+                    queue_ttl_secs: None,
+                },
+                t0,
+            )
+            .unwrap()
+            .lease
+            .unwrap();
+
+        let bob_q = store
+            .request_lease(
+                &RequestParams {
+                    platform_user: "bob".into(),
+                    kind: "gpu".into(),
+                    count: 1,
+                    duration_secs: 3600,
+                    priority: Priority::Normal,
+                    task_name: "bob-48g".into(),
+                    label_selector: BTreeMap::new(),
+                    preferred_node: Some("node-mix".into()),
+                    resource_ids: None,
+                    share_mode: ShareMode::Shared,
+                    vram_gb: Some(48),
+                    idempotency_key: None,
+                    wait_if_busy: true,
+                    queue_ttl_secs: None,
+                },
+                t0 + Duration::seconds(5),
+            )
+            .unwrap();
+        assert!(bob_q.queued);
+        let bob_id = bob_q.lease.unwrap().lease_id;
+
+        assert!(
+            store
+                .matching_waiting_queue_ids(&alice, t0 + Duration::seconds(10))
+                .unwrap()
+                .is_empty(),
+            "48GB queued shared request must not contest 24GB GPU lease"
+        );
+        assert_eq!(
+            store
+                .matching_waiting_queue_ids(&charlie, t0 + Duration::seconds(10))
+                .unwrap(),
+            vec![bob_id]
+        );
+    }
+
+    #[test]
+    fn test_queue_promotion_resets_created_at_for_warn_and_idle_detection() {
+        let mut store = LeaseStore::open_in_memory().unwrap();
+        let t0 = Utc::now();
+        store
+            .upsert_resource(&Resource {
+                node: "node-a".into(),
+                kind: "gpu".into(),
+                resource_id: "0".into(),
+                labels: BTreeMap::from([("vram_gb".into(), "48".into())]),
+                topo_group: "sw0".into(),
+            })
+            .unwrap();
+        store.record_node_heartbeat("node-a", t0).unwrap();
+
+        let alice = store
+            .request_lease(
+                &RequestParams {
+                    platform_user: "alice".into(),
+                    kind: "gpu".into(),
+                    count: 1,
+                    duration_secs: 3600,
+                    priority: Priority::Normal,
+                    task_name: "alice-job".into(),
+                    label_selector: BTreeMap::new(),
+                    preferred_node: Some("node-a".into()),
+                    resource_ids: None,
+                    share_mode: ShareMode::Exclusive,
+                    vram_gb: None,
+                    idempotency_key: None,
+                    wait_if_busy: false,
+                    queue_ttl_secs: None,
+                },
+                t0,
+            )
+            .unwrap()
+            .lease
+            .unwrap();
+
+        // Bob queues for a short 15-minute (900s) lease at t0 + 10s
+        let bob_q = store
+            .request_lease(
+                &RequestParams {
+                    platform_user: "bob".into(),
+                    kind: "gpu".into(),
+                    count: 1,
+                    duration_secs: 900,
+                    priority: Priority::Normal,
+                    task_name: "bob-short".into(),
+                    label_selector: BTreeMap::new(),
+                    preferred_node: Some("node-a".into()),
+                    resource_ids: None,
+                    share_mode: ShareMode::Exclusive,
+                    vram_gb: None,
+                    idempotency_key: None,
+                    wait_if_busy: true,
+                    queue_ttl_secs: Some(7200),
+                },
+                t0 + Duration::seconds(10),
+            )
+            .unwrap();
+        assert!(bob_q.queued);
+        let bob_id = bob_q.lease.unwrap().lease_id;
+
+        // 1 hour later, Alice releases and Bob is promoted
+        let t_promote = t0 + Duration::seconds(3600);
+        store.record_node_heartbeat("node-a", t_promote).unwrap();
+        let (released, promoted) = store
+            .release_lease_and_promote(&alice.lease_id, t_promote)
+            .unwrap();
+        assert!(released);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].lease_id, bob_id);
+        assert_eq!(promoted[0].created_at, t_promote);
+        assert_eq!(promoted[0].expires_at, t_promote + Duration::seconds(900));
+
+        // 60s after promotion: effective_warn_secs is min(900, 900/3) = 300s, so must stay ACTIVE
+        let t_check = t_promote + Duration::seconds(60);
+        store.record_node_heartbeat("node-a", t_check).unwrap();
+        assert!(store.tick(t_check).unwrap().is_empty());
+        assert_eq!(
+            store.get_lease(&bob_id).unwrap().unwrap().status,
+            LeaseStatus::Active
+        );
+
+        // With 0 procs & 0 VRAM telemetry 60s after promotion, must NOT be flagged as idle (< 30m)
+        store
+            .update_resource_telemetry(
+                "node-a",
+                "gpu",
+                "0",
+                Some(&ResourceTelemetry {
+                    gpu_util_pct: 0,
+                    mem_used_mib: 0,
+                    mem_total_mib: 49152,
+                    processes: vec![],
+                }),
+            )
+            .unwrap();
+        let nodes = store.build_node_overviews(Some("gpu"), t_check).unwrap();
+        let active = store.list_active_leases().unwrap();
+        assert!(LeaseStore::find_idle_lease_ids(&nodes, &active, t_check).is_empty());
     }
 }

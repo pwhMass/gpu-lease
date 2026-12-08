@@ -133,7 +133,8 @@ pub fn plan_gpu_evictions(
 ) -> Vec<u32> {
     let held: BTreeSet<_> = leases.iter()
         .filter(|lease| lease.node == node && lease.kind == "gpu"
-            && lease.status != LeaseStatus::Released && now < lease.grace_ends_at)
+            && !matches!(lease.status, LeaseStatus::Released | LeaseStatus::Queued)
+            && now < lease.grace_ends_at)
         .flat_map(|lease| lease.resource_ids.iter().map(String::as_str))
         .collect();
     let protected: BTreeSet<_> = processes.iter()
@@ -259,7 +260,7 @@ where
     for lease in leases {
         if lease.node != node
             || lease.kind != "gpu"
-            || lease.status == LeaseStatus::Released
+            || matches!(lease.status, LeaseStatus::Released | LeaseStatus::Queued)
             || now >= lease.grace_ends_at
         {
             continue;
@@ -493,5 +494,63 @@ mod tests {
             },
         );
         assert_eq!(to_evict, vec![200]);
+    }
+
+    #[test]
+    fn test_queued_leases_do_not_protect_processes_from_eviction() {
+        let now = Utc::now();
+        let queued = Lease {
+            lease_id: "ls_queued".into(),
+            platform_user: "alice".into(),
+            node: "node-a".into(),
+            kind: "gpu".into(),
+            resource_ids: vec!["0".into()],
+            priority: Priority::Normal,
+            share_mode: crate::model::ShareMode::Exclusive,
+            vram_gb: None,
+            status: LeaseStatus::Queued,
+            task_name: "waiting".into(),
+            created_at: now,
+            expires_at: now + Duration::hours(1),
+            grace_ends_at: now + Duration::hours(1),
+        };
+        let procs = vec![
+            GpuProcess {
+                gpu_id: "0".into(),
+                pid: 301,
+                used_mem_mib: 1024,
+            },
+            GpuProcess {
+                gpu_id: "0".into(),
+                pid: 302,
+                used_mem_mib: 512,
+            },
+        ];
+
+        // plan_gpu_evictions must NOT treat a QUEUED lease as holding GPU 0
+        let evicted_basic =
+            plan_gpu_evictions("node-a", std::slice::from_ref(&queued), &procs, now);
+        assert_eq!(evicted_basic, vec![301, 302]);
+
+        // plan_gpu_evictions_with_ownership must NOT protect host UID or DockerOwned container of queued user
+        let plan = plan_gpu_evictions_with_ownership(
+            "node-a",
+            std::slice::from_ref(&queued),
+            &procs,
+            now,
+            &BTreeSet::new(),
+            |u, _| u.to_string(),
+            |u| (u == "alice").then_some(1001),
+            |pid| match pid {
+                301 => Some(ProcessOwnership::HostUid(1001)),
+                302 => Some(ProcessOwnership::DockerOwned {
+                    owner_user: "alice".into(),
+                    container_id: "cid_alice".into(),
+                }),
+                _ => None,
+            },
+        );
+        assert_eq!(plan.pids, vec![301]);
+        assert_eq!(plan.docker_containers, vec!["cid_alice".to_string()]);
     }
 }

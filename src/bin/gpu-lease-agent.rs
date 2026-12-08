@@ -139,6 +139,150 @@ fn resolve_local_uid(linux_user: &str) -> Option<u32> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
+fn seed_known_users_from_state_dir(state_dir: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut known_users = BTreeSet::new();
+    let mut known_state_users = BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir(state_dir) else {
+        return (known_users, known_state_users);
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if let Some(user) = name.strip_suffix(".env") {
+            if !user.is_empty() {
+                known_users.insert(user.to_string());
+            }
+        } else if let Some(user) = name.strip_suffix(".json") {
+            if !user.is_empty() {
+                known_state_users.insert(user.to_string());
+            }
+        }
+    }
+    (known_users, known_state_users)
+}
+
+const MAX_UID_RESOLVE_RETRIES: u32 = 3;
+
+fn revoke_released_users<D, U>(
+    driver: &D,
+    state_dir: &Path,
+    mode: ReconcileMode,
+    known_users: &mut BTreeSet<String>,
+    current_plan_users: &BTreeSet<String>,
+    uid_miss_counts: &mut BTreeMap<String, u32>,
+    resolve_uid: U,
+) where
+    D: ResourceDriver,
+    U: Fn(&str) -> Option<u32>,
+{
+    for active_user in current_plan_users {
+        uid_miss_counts.remove(active_user);
+    }
+    let released_users: Vec<String> = known_users
+        .difference(current_plan_users)
+        .cloned()
+        .collect();
+    for linux_user in released_users {
+        let Some(uid) = resolve_uid(&linux_user) else {
+            let misses = uid_miss_counts.entry(linux_user.clone()).or_insert(0);
+            *misses += 1;
+            if *misses < MAX_UID_RESOLVE_RETRIES {
+                warn!(
+                    user = %linux_user,
+                    attempt = *misses,
+                    max_attempts = MAX_UID_RESOLVE_RETRIES,
+                    "resolve_local_uid failed during revoke; will retry next tick"
+                );
+                continue;
+            }
+            warn!(
+                user = %linux_user,
+                attempts = *misses,
+                "resolve_local_uid repeatedly failed; dropping stale user from revoke tracking"
+            );
+            if mode == ReconcileMode::Enforce {
+                if let Err(e) = write_user_env_file(state_dir, &linux_user, &[]) {
+                    warn!(user = %linux_user, error = %e, "clear stale user env file failed");
+                }
+            }
+            known_users.remove(&linux_user);
+            uid_miss_counts.remove(&linux_user);
+            continue;
+        };
+        uid_miss_counts.remove(&linux_user);
+        let revoke_plan = gpu_lease::reconcile::UserSlicePlan {
+            linux_username: linux_user.clone(),
+            uid,
+            kind: driver.kind().into(),
+            allowed_ids: vec![],
+            command_args: driver.build_args(uid, &[]),
+        };
+        let apply_ok = match driver.apply(&revoke_plan, mode) {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(
+                    user = %linux_user,
+                    error = %e,
+                    "revoke slice plan failed; will retry next tick"
+                );
+                false
+            }
+        };
+        let env_ok = if mode == ReconcileMode::Enforce {
+            match write_user_env_file(state_dir, &linux_user, &[]) {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!(
+                        user = %linux_user,
+                        error = %e,
+                        "clear user env file failed; will retry next tick"
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if apply_ok && env_ok {
+            known_users.remove(&linux_user);
+        }
+    }
+}
+
+fn clear_released_user_states(
+    state_dir: &Path,
+    known_state_users: &mut BTreeSet<String>,
+    current_state_users: &BTreeSet<String>,
+    server_time: chrono::DateTime<chrono::Utc>,
+) {
+    for linux_user in known_state_users
+        .difference(current_state_users)
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        match write_user_lease_state(state_dir, &linux_user, &[], server_time) {
+            Ok(()) => {
+                known_state_users.remove(&linux_user);
+            }
+            Err(e) => {
+                warn!(
+                    user = %linux_user,
+                    error = %e,
+                    "clear user lease state failed; will retry next tick"
+                );
+            }
+        }
+    }
+}
+
 fn mock_gpu_resources(node: &str, count: u32) -> Vec<Resource> {
     (0..count)
         .map(|i| {
@@ -219,10 +363,9 @@ async fn main() -> Result<()> {
     let driver = GpuSystemdDriver;
     let mut ticker = tokio::time::interval(Duration::from_secs(cli.interval_secs.max(1)));
 
-    // 记住曾经在本机持有过租约的用户，确保释放后也会被调谐回“零卡放行”
-    let mut known_users: BTreeSet<String> = BTreeSet::new();
-    // 记住曾经写入过本机状态 JSON 的用户，确保无活跃租约时清空 leases[] 唤醒 gpu-lease-wait
-    let mut known_state_users: BTreeSet<String> = BTreeSet::new();
+    // 启动时从 state_dir 恢复曾持有过租约 / 状态文件的用户，确保 agent 重启后仍能收回孤儿权限并清空状态 JSON
+    let (mut known_users, mut known_state_users) = seed_known_users_from_state_dir(&cli.state_dir);
+    let mut uid_miss_counts: BTreeMap<String, u32> = BTreeMap::new();
 
     info!(
         node = %cli.node,
@@ -340,27 +483,16 @@ async fn main() -> Result<()> {
             st.exempt_uids = resolve_exempt_uids(&evict_exempt_spec);
         }
 
-        // 对曾经拿过卡但现在已无任何活跃租约的用户，显式收回其全部 GPU 放行权限
-        let released_users: Vec<String> = known_users
-            .difference(&current_plan_users)
-            .cloned()
-            .collect();
-        for linux_user in released_users {
-            if let Some(uid) = resolve_local_uid(&linux_user) {
-                let revoke_plan = gpu_lease::reconcile::UserSlicePlan {
-                    linux_username: linux_user.clone(),
-                    uid,
-                    kind: "gpu".into(),
-                    allowed_ids: vec![],
-                    command_args: driver.build_args(uid, &[]),
-                };
-                let _ = driver.apply(&revoke_plan, mode);
-            }
-            if mode == ReconcileMode::Enforce {
-                let _ = write_user_env_file(&cli.state_dir, &linux_user, &[]);
-            }
-            known_users.remove(&linux_user);
-        }
+        // 对曾经拿过卡但现在已无任何活跃租约的用户，显式收回其全部 GPU 放行权限（失败则保留以便下轮重试）
+        revoke_released_users(
+            &driver,
+            &cli.state_dir,
+            mode,
+            &mut known_users,
+            &current_plan_users,
+            &mut uid_miss_counts,
+            resolve_local_uid,
+        );
 
         // 2. 按用户写入 /run/gpu-leases/<linux_user>.json（audit / enforce 统一落盘，供本机 gpu-lease-wait 监听唤醒；纯状态文件无管控副作用）
         let mut payloads_by_user: BTreeMap<String, Vec<ActionPayload>> = BTreeMap::new();
@@ -376,18 +508,12 @@ async fn main() -> Result<()> {
                 .push(ActionPayload::from_lease(lease, resp.server_time, true));
         }
         let current_state_users: BTreeSet<String> = payloads_by_user.keys().cloned().collect();
-        for linux_user in known_state_users
-            .difference(&current_state_users)
-            .cloned()
-            .collect::<Vec<_>>()
-        {
-            if let Err(e) =
-                write_user_lease_state(&cli.state_dir, &linux_user, &[], resp.server_time)
-            {
-                warn!(user = %linux_user, error = %e, "clear user lease state failed");
-            }
-            known_state_users.remove(&linux_user);
-        }
+        clear_released_user_states(
+            &cli.state_dir,
+            &mut known_state_users,
+            &current_state_users,
+            resp.server_time,
+        );
         for (linux_user, payloads) in &payloads_by_user {
             known_state_users.insert(linux_user.clone());
             if let Err(e) =
@@ -473,5 +599,180 @@ trait PlanDisplay {
 impl PlanDisplay for gpu_lease::reconcile::UserSlicePlan {
     fn allowed_gpus_display(&self) -> &[String] {
         &self.allowed_ids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MockDriver {
+        should_fail: AtomicBool,
+    }
+
+    impl ResourceDriver for MockDriver {
+        fn kind(&self) -> &'static str {
+            "gpu"
+        }
+
+        fn build_args(&self, uid: u32, allowed_ids: &[String]) -> Vec<String> {
+            vec![format!("uid={uid}"), allowed_ids.join(",")]
+        }
+
+        fn apply(
+            &self,
+            _plan: &gpu_lease::reconcile::UserSlicePlan,
+            _mode: ReconcileMode,
+        ) -> Result<()> {
+            if self.should_fail.load(Ordering::SeqCst) {
+                anyhow::bail!("simulated systemctl failure");
+            }
+            Ok(())
+        }
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gpu_lease_agent_{label}_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_seed_known_users_from_state_dir_ignores_temp_and_non_user_files() {
+        let dir = temp_dir("seed");
+        std::fs::write(dir.join("alice.env"), "export CUDA_VISIBLE_DEVICES=\"0\"\n").unwrap();
+        std::fs::write(dir.join("bob.json"), "{}").unwrap();
+        std::fs::write(dir.join("carol.env"), "").unwrap();
+        std::fs::write(dir.join("carol.json"), "{}").unwrap();
+        // Should be ignored: dotfiles/temp files, unrelated extensions, directories
+        std::fs::write(dir.join(".alice.env.tmp"), "").unwrap();
+        std::fs::write(dir.join(".bob.json.tmp"), "").unwrap();
+        std::fs::write(dir.join(".hidden.env"), "").unwrap();
+        std::fs::write(dir.join("readme.txt"), "hello").unwrap();
+        std::fs::create_dir(dir.join("subdir.env")).unwrap();
+        std::fs::create_dir(dir.join("subdir.json")).unwrap();
+
+        let (known_users, known_state_users) = seed_known_users_from_state_dir(&dir);
+        assert_eq!(
+            known_users,
+            BTreeSet::from(["alice".to_string(), "carol".to_string()])
+        );
+        assert_eq!(
+            known_state_users,
+            BTreeSet::from(["bob".to_string(), "carol".to_string()])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_revoke_and_clear_retain_users_on_failure_and_succeed_on_retry() {
+        let dir = temp_dir("retry");
+        let bad_dir_file = dir.join("not_a_dir");
+        std::fs::write(&bad_dir_file, "blocker").unwrap();
+
+        let driver = MockDriver {
+            should_fail: AtomicBool::new(true),
+        };
+        let mut known_users = BTreeSet::from(["alice".to_string(), "bob".to_string()]);
+        let current_plan_users = BTreeSet::new();
+        let mut uid_miss_counts = BTreeMap::new();
+
+        // 1. Both fail: alice fails resolve_uid, bob fails driver.apply -> both stay in known_users
+        revoke_released_users(
+            &driver,
+            &dir,
+            ReconcileMode::Enforce,
+            &mut known_users,
+            &current_plan_users,
+            &mut uid_miss_counts,
+            |u| (u == "bob").then_some(1002),
+        );
+        assert!(known_users.contains("alice"));
+        assert!(known_users.contains("bob"));
+
+        // 2. driver.apply succeeds, but env file write fails (bad_dir_file is a file) -> bob stays in known_users
+        driver.should_fail.store(false, Ordering::SeqCst);
+        revoke_released_users(
+            &driver,
+            &bad_dir_file,
+            ReconcileMode::Enforce,
+            &mut known_users,
+            &current_plan_users,
+            &mut uid_miss_counts,
+            |u| (u == "bob").then_some(1002),
+        );
+        assert!(known_users.contains("bob"));
+
+        // 3. Next tick: both resolve_uid, driver.apply, and env file write succeed -> both removed
+        revoke_released_users(
+            &driver,
+            &dir,
+            ReconcileMode::Enforce,
+            &mut known_users,
+            &current_plan_users,
+            &mut uid_miss_counts,
+            |u| match u {
+                "alice" => Some(1001),
+                "bob" => Some(1002),
+                _ => None,
+            },
+        );
+        assert!(known_users.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("alice.env")).unwrap(),
+            "export CUDA_VISIBLE_DEVICES=\"\"\n"
+        );
+
+        // 3b. Permanently deleted user: drops after MAX_UID_RESOLVE_RETRIES and clears stale .env
+        let mut ghost_users = BTreeSet::from(["ghost".to_string()]);
+        let mut ghost_misses = BTreeMap::new();
+        for _ in 0..(MAX_UID_RESOLVE_RETRIES - 1) {
+            revoke_released_users(
+                &driver,
+                &dir,
+                ReconcileMode::Enforce,
+                &mut ghost_users,
+                &current_plan_users,
+                &mut ghost_misses,
+                |_| None,
+            );
+            assert!(ghost_users.contains("ghost"));
+        }
+        revoke_released_users(
+            &driver,
+            &dir,
+            ReconcileMode::Enforce,
+            &mut ghost_users,
+            &current_plan_users,
+            &mut ghost_misses,
+            |_| None,
+        );
+        assert!(ghost_users.is_empty());
+        assert!(ghost_misses.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ghost.env")).unwrap(),
+            "export CUDA_VISIBLE_DEVICES=\"\"\n"
+        );
+
+        // 4. clear_released_user_states: retains user on write error, removes on retry
+        let now = chrono::Utc::now();
+        let mut known_state_users = BTreeSet::from(["alice".to_string()]);
+        let current_state_users = BTreeSet::new();
+        clear_released_user_states(&bad_dir_file, &mut known_state_users, &current_state_users, now);
+        assert!(known_state_users.contains("alice"));
+
+        clear_released_user_states(&dir, &mut known_state_users, &current_state_users, now);
+        assert!(known_state_users.is_empty());
+        let state_raw = std::fs::read_to_string(dir.join("alice.json")).unwrap();
+        let state_json: serde_json::Value = serde_json::from_str(&state_raw).unwrap();
+        assert_eq!(state_json["leases"], serde_json::json!([]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
