@@ -102,12 +102,12 @@
 - 默认关闭，在 `agent.env` 配置 `GPU_LEASE_DOCKER_GUARD_SOCKET=/run/gpu-lease-docker.sock` 按需启用。
 - 通过内核 `SO_PEERCRED` 识别真实调用者 UID：
   - **非 GPU 容器**（如数据库、网络/5G 服务）：原样透传，零干扰。
-  - **GPU / 特权容器**：拦截 `--privileged`、挂载 `docker.sock`/`/dev`、CDI 与越权 `--gpus`；有租约时自动将 `--gpus all` 收紧为已租卡 `DeviceIDs`，注入不可伪造的 `gpu-lease.owner=<user>` 并强制覆写 `gpu-lease.exempt="false"`（覆盖镜像自带标签）。
-  - **连接安全与断连保护**：普通 HTTP 请求单事务 `Connection: close` 收口（阻断 `GET /_ping` keep-alive/pipeline 复用绕过），门禁快照按内核 UID + 租约截止时间缓存（控制面断连时既有容器 Fail-Open，但过期租约自动停止签发新 GPU 容器）。
+  - **GPU / 特权容器**：拦截 `--privileged`、`POST /containers/{id}/exec` 的 `Privileged: true`、规范化后的危险路径挂载（`/`、`/var`、`/var/run`、`/run`、`/dev`、`docker.sock` 及 `/dev//nvidia*`）、CDI 与越权 `--gpus`（支持合并多条 `DeviceRequests`）；有租约时自动将 `--gpus all` 收紧为已租卡 `DeviceIDs`，注入不可伪造的 `gpu-lease.owner=<user>` 并强制覆写 `gpu-lease.exempt="false"`（覆盖镜像自带标签）。
+  - **连接安全与断连保护**：非 hijack 路径剥离 `Upgrade` 并以 `Connection: close` 单事务收口（hijack 路径仅在上游返回 `101` 时进入双向透传，阻断 keep-alive/pipeline/Upgrade 走私绕过），门禁快照按内核 UID + 租约截止时间缓存（控制面断连时既有容器 Fail-Open，但过期租约自动停止签发新 GPU 容器）。
 
 ### 4. 已知边界（选型参考）
 1. 若普通成员在宿主机保留无限制 `sudo` 或直连 `/var/run/docker.sock`，仍可从操作系统层绕过管控；因此在不收回 `sudo` 的实验室环境中，定位为「透明治理 + 防误用」而非强硬多租户安全边界。
-2. Docker 门禁当前按 `gpu-lease.owner`（用户+节点+卡号）匹配归属，不绑定单条 `lease_id`；且目前仅拦截 `containers/create`，不拦截已停止容器的 `docker start/restart`（若被手动重启，会在下轮探测到 GPU 进程后再次被 `docker stop`）。
+2. Docker 门禁当前按 `gpu-lease.owner`（用户+节点+卡号）匹配归属，不绑定单条 `lease_id`；且目前仅拦截 `containers/create` 与 `containers/{id}/exec`（特权提权），不拦截已停止容器的 `docker start/restart`（若被手动重启，会在下轮探测到 GPU 进程后再次被 `docker stop`）。
 
 ---
 

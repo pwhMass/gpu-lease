@@ -34,8 +34,8 @@
 - 2026-12-07：新增轻量 FIFO 忙时排队（`wait_if_busy` / `queue_ttl_hours`）、MCP 协议与参数加固、可配置清场豁免（`GPU_LEASE_EVICT_EXEMPT_USERS=root`）与 `user-0.slice` root 逃生通道；完成单机 `enforce` 压测与回滚及双交叉审计。
 
 ## 阻塞
-- `enforce` 模式暂缓全量推广：部分节点为 Ubuntu 20.04 + systemd 245（hybrid cgroups），待评估统一 cgroups v2 或 v1 适配并补齐 Agent 重启持久化/UUID 映射后再灰度。
+- `enforce` 模式暂缓全量推广：部分节点为 Ubuntu 20.04 + systemd 245（hybrid cgroups），待评估统一 cgroups v2 或 v1 适配并补齐 GPU UUID 映射后再灰度（Agent 重启状态目录恢复已在 `9f231c8` 补齐）。
 
 ## 下一步
 1. 按需在 `gpu-lease-agent` 侧上线可配置豁免与 `user-0.slice` 模板（当前仍保持 `audit` 模式）。
-2. 评估 Ubuntu 20.04 + systemd 245 节点 cgroups 适配与 Agent 重启持久化/UUID 映射后再推进 `enforce` 灰度。
+2. 评估 Ubuntu 20.04 + systemd 245 节点 cgroups 适配与 GPU UUID 映射后再推进 `enforce` 灰度。
