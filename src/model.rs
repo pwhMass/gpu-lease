@@ -123,6 +123,79 @@ impl LeaseStatus {
     }
 }
 
+/// L2 半硬预约状态机
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReservationStatus {
+    Scheduled,
+    Activated,
+    Queued,
+    Cancelled,
+    Expired,
+}
+
+impl ReservationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scheduled => "SCHEDULED",
+            Self::Activated => "ACTIVATED",
+            Self::Queued => "QUEUED",
+            Self::Cancelled => "CANCELLED",
+            Self::Expired => "EXPIRED",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "SCHEDULED" => Some(Self::Scheduled),
+            "ACTIVATED" => Some(Self::Activated),
+            "QUEUED" => Some(Self::Queued),
+            "CANCELLED" => Some(Self::Cancelled),
+            "EXPIRED" => Some(Self::Expired),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reservation {
+    pub reservation_id: String,
+    pub platform_user: String,
+    pub node: String,
+    pub kind: String,
+    pub resource_ids: Vec<String>,
+    #[serde(default)]
+    pub share_mode: ShareMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_gb: Option<u32>,
+    pub start_at: DateTime<Utc>,
+    pub end_at: DateTime<Utc>,
+    pub task_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub status: ReservationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateReservationParams {
+    pub platform_user: String,
+    pub node: String,
+    pub kind: String,
+    pub resource_ids: Vec<String>,
+    #[serde(default)]
+    pub share_mode: ShareMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_gb: Option<u32>,
+    pub start_at: DateTime<Utc>,
+    pub end_at: DateTime<Utc>,
+    pub task_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// 通用可调度资源：既可以是 GPU（kind="gpu", resource_id="0"），也可以是 CPU 池/开发板/NPU 等
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Resource {
@@ -141,6 +214,20 @@ pub struct UserRecord {
     pub max_concurrent: usize,
     pub webhook_url: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserNodeBinding {
+    pub platform_user: String,
+    pub node: String,
+    pub linux_username: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeBindingStatus {
+    pub node: String,
+    pub linux_username: String,
+    pub is_explicit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +262,14 @@ pub struct ActionPayload {
     pub grace_remaining_seconds: i64,
     pub can_renew: bool,
     pub next_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_wake_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_wake_after_seconds: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_url: Option<String>,
 }
 
 impl ActionPayload {
@@ -184,7 +279,7 @@ impl ActionPayload {
 
         let next_actions = match lease.status {
             LeaseStatus::Queued => vec![
-                "Queued for resource; poll resource_overview to check promotion to ACTIVE".into(),
+                "Queued for resource; wait for promotion via watch_url (curl -sSN \"${watch_url}&mode=stream\") instead of polling".into(),
                 format!(
                     "Call resource_release(lease_id='{}') to cancel queued request",
                     lease.lease_id
@@ -242,6 +337,10 @@ impl ActionPayload {
             grace_remaining_seconds,
             can_renew,
             next_actions,
+            expires_at: None,
+            recommended_wake_at: None,
+            recommended_wake_after_seconds: None,
+            watch_url: None,
         }
     }
 }
@@ -270,7 +369,7 @@ pub struct RequestParams {
     /// 无空闲资源时是否进入轻量化 FIFO 排队队列（默认 false，立即返回）
     #[serde(default, skip_serializing_if = "is_false")]
     pub wait_if_busy: bool,
-    /// 排队最大等待 TTL（秒，可选；默认 6 小时，上限 24 小时，超时自动失效防幽灵占卡）
+    /// 排队最大等待 TTL（秒，可选；默认 24 小时，上限 168 小时 / 7 天，超时自动失效防幽灵占卡）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_ttl_secs: Option<i64>,
 }
@@ -284,6 +383,15 @@ pub struct RequestOutcome {
     pub preempted_lease_ids: Vec<String>,
     pub message: String,
     pub next_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_available_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_contention_warning: Option<String>,
+    /// 内部标记：本次请求是否将软超期持卡人转入 GRACE_PERIOD（不对外序列化，供网关唤醒长连接）
+    #[serde(skip)]
+    pub soft_overrun_grace_triggered: bool,
 }
 
 /// 续租响应：兼容平铺的 Lease 字段，并在有竞争排队时附带简洁的半自觉加时预算与顺延信息
@@ -320,8 +428,41 @@ pub struct ResourceTelemetry {
     pub mem_used_mib: u32,
     pub mem_total_mib: u32,
     pub gpu_util_pct: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gpu_util_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_util_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_mem_util_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_samples: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub processes: Vec<ResourceProcessView>,
+}
+
+impl ResourceTelemetry {
+    /// 窗口内有效峰值 GPU 算力（兼容老版本 Agent 未上报 max_gpu_util_pct 的场景）
+    pub fn effective_peak_gpu_util_pct(&self) -> u32 {
+        self.max_gpu_util_pct
+            .unwrap_or(self.gpu_util_pct)
+            .max(self.gpu_util_pct)
+            .min(100)
+    }
+
+    /// 窗口内有效峰值显存控制器带宽利用率（未上报时为 0）
+    pub fn effective_peak_mem_util_pct(&self) -> u32 {
+        self.max_mem_util_pct
+            .or(self.mem_util_pct)
+            .unwrap_or(0)
+            .min(100)
+    }
+
+    /// 判断本周期是否存在有效计算活动（显存达标且算力峰值或显存带宽峰值达标）
+    pub fn is_compute_active(&self, vram_threshold_mib: u32, util_threshold_pct: u32) -> bool {
+        self.mem_used_mib >= vram_threshold_mib
+            && (self.effective_peak_gpu_util_pct() >= util_threshold_pct
+                || self.effective_peak_mem_util_pct() >= util_threshold_pct)
+    }
 }
 
 /// 节点定时向中心上报自身资源，并在同一次响应里拉取本机期望状态（Pull-only）
@@ -394,6 +535,8 @@ pub struct ResourceStatusView {
     pub active_holders: Vec<SharedHolderView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<ResourceTelemetry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upcoming_reservations: Vec<Reservation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,4 +557,217 @@ pub struct FeedbackMessage {
     pub category: String,
     pub content: String,
     pub created_at: DateTime<Utc>,
+}
+
+/// Admin GPU 利用率看板统计窗口
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnalyticsRange {
+    #[default]
+    Day,
+    Week,
+    Month,
+}
+
+impl AnalyticsRange {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "day" | "24h" => Some(Self::Day),
+            "week" | "7d" => Some(Self::Week),
+            "month" | "30d" => Some(Self::Month),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+        }
+    }
+
+    pub fn bucket_granularity(self) -> &'static str {
+        match self {
+            Self::Day => "hour",
+            Self::Week | Self::Month => "day",
+        }
+    }
+}
+
+/// 租期 GPU 利用效率评级
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EfficiencyGrade {
+    NoData,
+    High,
+    Medium,
+    VramIdle,
+    LowIdle,
+}
+
+impl EfficiencyGrade {
+    pub fn classify(
+        sample_count: u64,
+        active_compute_rate_pct: f64,
+        vram_held_idle_rate_pct: f64,
+    ) -> Self {
+        if sample_count == 0 {
+            Self::NoData
+        } else if active_compute_rate_pct >= 50.0 {
+            Self::High
+        } else if active_compute_rate_pct >= 20.0 {
+            Self::Medium
+        } else if vram_held_idle_rate_pct >= 50.0 {
+            Self::VramIdle
+        } else {
+            Self::LowIdle
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UtilizationSummary {
+    pub total_samples: u64,
+    pub sampled_gpu_hours: f64,
+    pub leased_rate_pct: f64,
+    pub vram_occupied_rate_pct: f64,
+    pub active_compute_rate_pct: f64,
+    pub vram_held_idle_rate_pct: f64,
+    #[serde(default)]
+    pub leased_vram_held_idle_rate_pct: f64,
+    #[serde(default)]
+    pub spot_or_unleased_vram_idle_rate_pct: f64,
+    pub empty_idle_rate_pct: f64,
+    pub leased_waste_rate_pct: f64,
+    pub avg_gpu_util_pct: f64,
+    pub avg_vram_util_pct: f64,
+    pub lease_count: usize,
+    pub low_efficiency_lease_count: usize,
+    pub insights: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UtilizationTrendPoint {
+    pub label: String,
+    pub bucket_start: DateTime<Utc>,
+    pub samples: u64,
+    pub leased_rate_pct: f64,
+    pub vram_occupied_rate_pct: f64,
+    pub active_compute_rate_pct: f64,
+    pub vram_held_idle_rate_pct: f64,
+    pub avg_gpu_util_pct: f64,
+    pub avg_vram_util_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HourlyHeatmapBucket {
+    pub hour: u32,
+    pub samples: u64,
+    pub leased_rate_pct: f64,
+    pub vram_occupied_rate_pct: f64,
+    pub active_compute_rate_pct: f64,
+    pub avg_gpu_util_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuUtilizationRow {
+    pub node: String,
+    pub kind: String,
+    pub resource_id: String,
+    pub model: String,
+    pub samples: u64,
+    pub sampled_gpu_hours: f64,
+    pub leased_rate_pct: f64,
+    pub vram_occupied_rate_pct: f64,
+    pub active_compute_rate_pct: f64,
+    pub vram_held_idle_rate_pct: f64,
+    #[serde(default)]
+    pub leased_vram_held_idle_rate_pct: f64,
+    #[serde(default)]
+    pub spot_or_unleased_vram_idle_rate_pct: f64,
+    pub avg_gpu_util_pct: f64,
+    pub avg_vram_util_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserUtilizationRow {
+    pub platform_user: String,
+    pub lease_count: usize,
+    pub sampled_gpu_hours: f64,
+    pub vram_occupied_rate_pct: f64,
+    pub active_compute_rate_pct: f64,
+    pub vram_held_idle_rate_pct: f64,
+    pub empty_idle_rate_pct: f64,
+    pub avg_gpu_util_pct: f64,
+    pub avg_vram_util_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseUtilizationRow {
+    pub lease_id: String,
+    pub platform_user: String,
+    pub node: String,
+    pub kind: String,
+    pub resource_ids: Vec<String>,
+    pub share_mode: ShareMode,
+    pub priority: Priority,
+    pub status: LeaseStatus,
+    pub task_name: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub sample_count: u64,
+    pub sampled_minutes: u64,
+    pub vram_occupied_rate_pct: f64,
+    pub active_compute_rate_pct: f64,
+    pub vram_held_idle_rate_pct: f64,
+    pub empty_idle_rate_pct: f64,
+    pub avg_gpu_util_pct: f64,
+    pub max_gpu_util_pct: u32,
+    pub avg_vram_util_pct: f64,
+    pub max_vram_used_mib: u32,
+    pub mem_total_mib: u32,
+    pub efficiency_grade: EfficiencyGrade,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UtilizationAnalyticsResponse {
+    pub range: String,
+    pub window_start: DateTime<Utc>,
+    pub window_end: DateTime<Utc>,
+    pub generated_at: DateTime<Utc>,
+    pub bucket_granularity: String,
+    pub summary: UtilizationSummary,
+    pub trend: Vec<UtilizationTrendPoint>,
+    pub hourly_heatmap: Vec<HourlyHeatmapBucket>,
+    pub by_gpu: Vec<GpuUtilizationRow>,
+    pub by_user: Vec<UserUtilizationRow>,
+    pub lease_breakdown: Vec<LeaseUtilizationRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseTimeseriesPoint {
+    pub bucket_start: DateTime<Utc>,
+    pub samples: u64,
+    pub avg_gpu_util_pct: f64,
+    pub max_gpu_util_pct: u32,
+    pub avg_vram_util_pct: f64,
+    pub avg_vram_used_mib: u32,
+    pub max_vram_used_mib: u32,
+    pub mem_total_mib: u32,
+    pub active_compute_rate_pct: f64,
+    pub vram_occupied_rate_pct: f64,
+    #[serde(default)]
+    pub vram_held_idle_rate_pct: f64,
+    pub avg_process_count: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseTimeseriesResponse {
+    pub lease: LeaseUtilizationRow,
+    pub bucket_secs: i64,
+    pub total_samples: u64,
+    pub first_sample_at: Option<DateTime<Utc>>,
+    pub last_sample_at: Option<DateTime<Utc>>,
+    pub points: Vec<LeaseTimeseriesPoint>,
 }

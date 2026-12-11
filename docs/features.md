@@ -26,8 +26,9 @@
    - `exclusive`：整卡独占，与任何其他租约互斥。
    - `shared`：需声明预计显存 `vram_gb`，按显存预算叠加拼卡（单卡最多 4 个共享租户），与独占租约互斥。
 3. **优先级与抢占**：
-   - `normal`（默认）：普通科研任务，不可被其他 `normal` 抢占。
-   - `spot`：空闲推理等可抢占任务，遇 `normal` 申请时自动进入宽限期并排空让卡。
+   - `normal`（默认）：普通科研任务，不可被其他 `normal` 或 `high` 强杀。
+   - `spot`：空闲推理等可抢占任务，遇 `normal` / `high` 或预约到点激活时自动进入宽限期并排空让卡。
+   - `high`：优先插队档（队列按 `priority DESC, created_at ASC` 排序，只插队首、绝不强杀正在运行的 `normal`）：普通用户默认每 7 天可自助发起 2 次、单次 ≤ 6h、同时最多 1 条未结束自助 `HIGH`（排除预约转正生成的 `HIGH`）且**必填理由**（面板高亮公示，多 `HIGH` 撞同卡时在 API/MCP 与 Web 面板醒目提示协调；可通过 `--high-self-service-weekly-quota` / `--high-self-service-max-hours` 调整，配额设为 `0` 自动退化为仅管理员可用）；管理员不受次数、并发与时长限制。
 4. **幂等与防呆上限**：
    - 支持 `idempotency_key` 防止 Agent 重试重复扣卡。
    - 服务端默认限制：单次申请 ≤ 168h，续租后剩余 ≤ 336h，单用户默认最大并发（活跃+排队）4 条，`task_name` ≤ 128 字符。
@@ -37,18 +38,25 @@
 ## 三、半自觉排队与疑似空转机制
 
 1. **轻量 FIFO 排队（`wait_if_busy=true`）**：
-   - 目标卡全忙时（支持精确指定卡或按型号/节点浮动申请），可进入 FIFO 排队（`status=QUEUED`），默认排队有效期 `queue_ttl_hours=6`（上限 24h）。
+   - 目标卡全忙时（支持精确指定卡或按型号/节点浮动申请），可进入 FIFO 排队（`status=QUEUED`），默认排队有效期 `queue_ttl_hours=24`（上限 168h / 7 天）。
    - 前序租约主动释放或超时释放后，控制面按先来后到自动晋升队首等待者为 `ACTIVE`。
    - 放弃排队可直接调用 `release` 接口或点击面板 **取消排队**。
 2. **有人排队时的「半自觉收尾加时」**：
    - **无人排队**：自由续租（`+1h` / `-1h` 或 MCP `resource_renew`）。
    - **有人排队等待时**：
-     - **MCP / Agent**：允许累计最多 **2 小时**的收尾加时（可传 `reason`），并**自动顺延排队者的 `queue_ttl`**，防止排队者因前序加时而超时出队；超过 2 小时后 MCP 续租将被拒绝，引导保存 checkpoint 释放或转人类确认。
-     - **Web 面板（人类）**：超过 2 小时仍需收尾时，可在面板填写理由并确认加时，理由会公开显示在租约列表中。
+     - **MCP / Agent**：允许累计最多 **`max(2h, 原租期 × 25%)`** 的收尾加时（最低保底 2 小时，可传 `reason`），并**自动顺延排队者的 `queue_ttl`**，防止排队者因前序加时而超时出队；超额后 MCP 续租将被拒绝，引导保存 checkpoint 释放或转人类确认。
+     - **Web 面板（人类）**：超过自动收尾额度仍需收尾时，可在面板填写理由并确认加时，理由会公开显示在租约列表中。
 3. **缩短租期（`-1h`）**：
    - `POST /api/leases/:id/renew` 支持负数 `add_hours`（如 `-1`），最短保留 60 秒底线，便于提前收尾。
 4. **疑似空转检测**：
    - 当一条活跃租约已持续 **≥ 30 分钟**，且实机回报 **0 个计算进程 & 显存 < 512 MiB** 时，面板自动标黄提醒 **疑似空转**。
+5. **L2 半硬预约（柔性避让 + 到点自动转正 / 转 `HIGH` 队首 + 防爽约自动回收）**：
+   - 支持普通用户提前最多 30 天预约指定节点/卡（单次 60s ~ 7 天，同资源时间窗防重叠，本人或管理员可取消 `SCHEDULED` 预约）。
+   - **柔性避让**：自动选卡优先避开近期有他人预约的卡；指定卡若跨越他人未来预约起点且空档 ≥ 10 分钟，自动将本次租约截断至预约起点并提示，空档 < 10 分钟则拒绝或排队（`spot` 不受限）；续租不跨越他人预约起点（Web 面板人类填理由可突破）。
+   - **到点不强杀**：到点时若卡空闲或仅被 `spot` 占则直接激活（抢占 `spot`）；若被他人 `normal`/`high` 拖堂占用，**绝不强杀**，而是自动转为 `HIGH` 队首排队（TTL 覆盖至 `end_at`），前任一释放即刻转正。
+   - **防爽约自动回收**：预约激活后超 30 分钟，若节点在线且最新遥测确认显存 < 512 MiB 且 0 计算进程，自动释放并释放给后续排队者。
+6. **无人排队时软超期（可配置）**：
+   - `gpu-lease-server` 提供 `--soft-overrun-when-uncontested` / `GPU_LEASE_SOFT_OVERRUN_WHEN_UNCONTESTED`（默认 `true`）：开启后，非 `spot` 活跃租约到期时若无人排队、无即将触发的他人预约且非空转，暂不清场（保持软超期提醒）；一旦有他人申卡或排队（含预约到点），立刻触发 10 分钟宽限期收尾；设为 `false` 时完全回退为严格到期过宽限期即清场。
 
 ---
 
@@ -56,12 +64,14 @@
 
 ### 1. MCP Streamable HTTP（`POST /mcp`，`2025-03-26`）
 - 鉴权：`Authorization: Bearer <API_Key>`（`users.token_hash` 仅存 SHA-256 哈希）。
-- 提供 5 个工具（带完整 `instructions` 与 `annotations`）：
-  - `resource_overview`：查询集群资源、实机遥测、`UNREGISTERED_BUSY`、活跃租约与排队队列
-  - `resource_request`：申请独占/共享租约或全忙排队（`wait_if_busy` / `queue_ttl_hours`）
-  - `resource_renew`：续租（支持可选 `reason`，遵循半自觉 2h 排队加时上限）
-  - `resource_release`：释放租约或取消排队（自动触发 FIFO 晋升）
+- 提供 7 个工具（带完整 `instructions` 与 `annotations`）：
+  - `resource_overview`：查询集群资源、实机遥测、`UNREGISTERED_BUSY`、活跃租约、排队队列与未来预约排期
+  - `resource_request`：申请独占/共享租约或全忙排队（支持 `wait_if_busy`、`queue_ttl_hours`、`priority="high"` 与 `reason`）
+  - `resource_renew`：续租（支持可选 `reason`，遵循半自觉 `max(2h, 原租期 × 25%)` 排队加时上限与 L2 预约避让）
+  - `resource_release`：释放租约或取消排队（自动触发按优先级+FIFO 晋升）
   - `resource_history`：查询历史租约记录
+  - `resource_reserve`：创建 L2 半硬预约（指定节点、卡号与未来时间窗）
+  - `resource_cancel_reservation`：取消 `SCHEDULED` 状态的预约（本人或管理员）
 
 ### 2. 核心 REST API 速查
 | 接口 | 作用 |
@@ -72,14 +82,18 @@
 | `POST /api/leases/:id/renew` | 续租或缩短（`add_hours` 正数延长、负数缩短；支持 `reason` 与 `confirm_override`） |
 | `POST /api/leases/:id/release` | 释放租约或取消排队 |
 | `GET /api/leases/history` | 查询历史租约（支持 `user`、`node`、`kind`、`limit`） |
+| `GET / POST /api/reservations` | 查询未结束预约列表 / 新建 L2 半硬预约 |
+| `DELETE /api/reservations/:id` | 取消 `SCHEDULED` 预约（本人或管理员） |
 | `GET / POST / DELETE /api/feedback` | 留言板：查看、发布主题、追加主题回复（`parent_id`）、作者或管理员级联删除 |
 | `GET /api/auth/verify` | ForwardAuth 鉴权端点 |
-| `POST /api/node/sync` | 节点 Agent 上报遥测并拉取期望状态（需管理员 Token） |
+| `POST /api/node/sync` | 节点 Agent 上报遥测并拉取期望状态（需管理员 Token；自动按分钟去重采样写入历史利用统计） |
+| `GET /api/admin/analytics/utilization` | **Admin 专属** GPU 利用效率看板聚合接口（非管理员 `403`；支持 `range=day\|week\|month`、`node`、`user` 筛选，返回核心汇总与诊断建议、时间序列趋势、24h 峰谷热力、单卡拆解、用户排行及每段租期利用率明细与效率评级） |
 
 ### 3. Web 面板特性
 - 顶部汇总卡片 + 可点击 GPU 卡片快速填表 + 按具体 GPU 型号下拉调度。
 - 活跃租约实时倒计时、`+1h` / `-1h` / 释放、疑似空转标黄提醒、排队队列展示与取消。
 - 留言板支持主题讨论与回复；底部内置折叠式 MCP 调试台。
+- **Admin 专属 GPU 利用效率看板（独立页面 `/admin/analytics`）**：主面板仅在 `is_admin` 账号下展示顶栏轻量入口「GPU 利用率看板 ↗」（普通用户不可见、零额外请求）；独立页面 `src/admin_analytics.html` 复读 `localStorage` Token 并纯通过 `GET /api/admin/analytics/utilization` 拉取（零外部 CDN 依赖），支持 `近 24 小时 (天)` / `近 7 天 (周)` / `近 30 天 (月)` 与节点/用户筛选，提供 6 张核心 KPI 卡片、自动优化诊断建议、纯原生响应式 SVG 多指标悬停趋势图、24 小时昼夜峰谷热力条、单卡/用户堆叠效率排行，以及每段租期 GPU 利用率明细表（含 `高效`/`一般`/`显存空占`/`低效空转`/`暂无采样` 评级与一键筛选低效租期）。
 
 ---
 

@@ -177,6 +177,11 @@ fn lease_missing_is_fatal(seen_in_lease_file: bool, acquired_at: Instant, now: I
     seen_in_lease_file || now.saturating_duration_since(acquired_at) >= SYNC_GRACE
 }
 
+fn lease_file_unreadable_is_fatal(unreadable_since: &mut Option<Instant>, now: Instant) -> bool {
+    let since = *unreadable_since.get_or_insert(now);
+    now.saturating_duration_since(since) >= SYNC_GRACE
+}
+
 async fn node_has_free_gpus(http: &reqwest::Client, cli: &Cli) -> Option<bool> {
     let url = format!("{}/api/overview?kind=gpu", cli.lease_server.trim_end_matches('/'));
     let resp = http
@@ -312,22 +317,35 @@ async fn engine_wake_up(
             }
             let deadline = Instant::now() + Duration::from_secs(cli.ready_timeout_secs.max(10));
             let mut seen_in_lease_file = false;
+            let mut unreadable_since: Option<Instant> = None;
             while Instant::now() < deadline {
+                let now = Instant::now();
                 match read_lease_event(&cli.lease_file, lease_id) {
                     Some(Some(ev)) => {
                         seen_in_lease_file = true;
+                        unreadable_since = None;
                         if is_preempt_or_release(ev) {
                             info!(lease_id = %lease_id, event = ?ev, "spot lease preempted during container startup");
                             return WakeOutcome::Failed;
                         }
                     }
                     Some(None) => {
-                        if lease_missing_is_fatal(seen_in_lease_file, acquired_at, Instant::now()) {
+                        unreadable_since = None;
+                        if lease_missing_is_fatal(seen_in_lease_file, acquired_at, now) {
                             info!(lease_id = %lease_id, "spot lease disappeared from state file during container startup");
                             return WakeOutcome::Failed;
                         }
                     }
-                    None => {}
+                    None => {
+                        if lease_file_unreadable_is_fatal(&mut unreadable_since, now) {
+                            warn!(
+                                lease_id = %lease_id,
+                                lease_file = %cli.lease_file.display(),
+                                "state file unreadable/missing past sync grace during container startup"
+                            );
+                            return WakeOutcome::Failed;
+                        }
+                    }
                 }
                 if !docker_container_running(container) {
                     warn!(container = container, "docker container exited before becoming ready");
@@ -586,6 +604,7 @@ async fn main() -> Result<()> {
         // 3. 持续监听本机状态文件；遇到 PREEMPTED / GRACE_PERIOD / RELEASED 立刻优雅撤离
         let mut yielded = false;
         let mut seen_in_lease_file = false;
+        let mut unreadable_since: Option<Instant> = None;
         let mut last_renew_attempt: Option<(String, Instant)> = None;
 
         while !yielded {
@@ -609,14 +628,26 @@ async fn main() -> Result<()> {
                 }
             }
 
+            let now = Instant::now();
             let Some(found) = read_lease_event(&cli.lease_file, &lease_id) else {
+                if lease_file_unreadable_is_fatal(&mut unreadable_since, now) {
+                    warn!(
+                        lease_id = %lease_id,
+                        lease_file = %cli.lease_file.display(),
+                        "state file continuously missing/unreadable past sync grace; yielding GPU"
+                    );
+                    run_hook(cli.gateway_on_down_cmd.as_deref(), &cli.node, &gpus);
+                    engine_sleep(&http, &cli).await;
+                    release_lease(&http, &cli, &lease_id).await;
+                    yielded = true;
+                }
                 continue;
             };
+            unreadable_since = None;
 
             match found {
                 Some(LeaseStatus::ExpiringSoon) => {
                     seen_in_lease_file = true;
-                    let now = Instant::now();
                     if should_attempt_renew(&last_renew_attempt, &lease_id, now) {
                         last_renew_attempt = Some((lease_id.clone(), now));
                         // 无竞争快到期时主动续约（同租约 30s 防抖）
@@ -647,12 +678,13 @@ async fn main() -> Result<()> {
                 }
                 None => {
                     // 等待 gpu-lease-agent 首次将新租约同步落盘，避免刚获批即误判退出
-                    if !lease_missing_is_fatal(seen_in_lease_file, acquired_at, Instant::now()) {
+                    if !lease_missing_is_fatal(seen_in_lease_file, acquired_at, now) {
                         continue;
                     }
                     info!(lease_id = %lease_id, "spot lease no longer present in state file; yielding GPU");
                     run_hook(cli.gateway_on_down_cmd.as_deref(), &cli.node, &gpus);
                     engine_sleep(&http, &cli).await;
+                    release_lease(&http, &cli, &lease_id).await;
                     yielded = true;
                 }
             }
@@ -725,6 +757,41 @@ mod tests {
             false,
             acquired,
             acquired + SYNC_GRACE
+        ));
+    }
+
+    #[test]
+    fn test_lease_file_unreadable_is_fatal() {
+        let t0 = Instant::now();
+        let mut unreadable_since = None;
+
+        // First unreadable read records start time and is not yet fatal
+        assert!(!lease_file_unreadable_is_fatal(&mut unreadable_since, t0));
+        assert_eq!(unreadable_since, Some(t0));
+
+        // Still within SYNC_GRACE -> not fatal
+        assert!(!lease_file_unreadable_is_fatal(
+            &mut unreadable_since,
+            t0 + SYNC_GRACE - Duration::from_secs(1)
+        ));
+
+        // Continuously unreadable past SYNC_GRACE -> fatal
+        assert!(lease_file_unreadable_is_fatal(
+            &mut unreadable_since,
+            t0 + SYNC_GRACE
+        ));
+
+        // Resetting on successful read starts a fresh grace window on next failure
+        unreadable_since = None;
+        let t1 = t0 + Duration::from_secs(100);
+        assert!(!lease_file_unreadable_is_fatal(&mut unreadable_since, t1));
+        assert!(!lease_file_unreadable_is_fatal(
+            &mut unreadable_since,
+            t1 + Duration::from_secs(10)
+        ));
+        assert!(lease_file_unreadable_is_fatal(
+            &mut unreadable_since,
+            t1 + SYNC_GRACE
         ));
     }
 

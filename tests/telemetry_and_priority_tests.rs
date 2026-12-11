@@ -78,6 +78,7 @@ fn unregistered_busy_blocks_spot_and_floating_normal_but_allows_pinned_normal_wi
                     used_mem_mib: 13976,
                     process_name: "strata-q4-lite".into(),
                 }],
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -91,6 +92,7 @@ fn unregistered_busy_blocks_spot_and_floating_normal_but_allows_pinned_normal_wi
                 mem_total_mib: 16311,
                 gpu_util_pct: 0,
                 processes: vec![],
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -150,6 +152,7 @@ async fn node_sync_persists_telemetry_and_exposes_it_in_overview() {
                 used_mem_mib: 7660,
                 process_name: "VLLM::EngineCore".into(),
             }],
+            ..Default::default()
         },
     );
     let sync = NodeSyncRequest {
@@ -206,7 +209,9 @@ async fn node_sync_persists_telemetry_and_exposes_it_in_overview() {
 
 #[tokio::test]
 async fn high_priority_is_hidden_admin_only_tier_over_rest_and_mcp() {
-    let store = LeaseStore::open_in_memory().unwrap();
+    let mut store = LeaseStore::open_in_memory().unwrap();
+    // 配额设为 0 时退化为仅管理员可用 HIGH（方案 A 兼容模式）
+    store.set_high_self_service_policy(0, 6.0);
     store
         .upsert_user("alice", "tok-alice", false, 4, None, now())
         .unwrap();
@@ -279,4 +284,116 @@ async fn high_priority_is_hidden_admin_only_tier_over_rest_and_mcp() {
     .unwrap();
     assert_eq!(ok_json["granted"], true);
     assert_eq!(ok_json["lease"]["priority"], "HIGH");
+}
+
+#[tokio::test]
+async fn self_service_high_priority_idempotent_retry_succeeds_over_rest_and_mcp() {
+    let mut store = LeaseStore::open_in_memory().unwrap();
+    store.set_high_self_service_policy(1, 6.0);
+    store
+        .upsert_user("alice", "tok-alice", false, 4, None, now())
+        .unwrap();
+    store
+        .upsert_resource(&common::resource("alpha", "gpu", "0", "sw0"))
+        .unwrap();
+    store
+        .record_node_heartbeat("alpha", chrono::Utc::now())
+        .unwrap();
+    let app = build_router(AppState::new(store));
+
+    // 1. Initial self-service HIGH request via REST consumes weekly quota (1/1) and active HIGH slot
+    let rest_first = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/leases/request")
+                .header("Authorization", "Bearer tok-alice")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"priority":"high","hours":2,"reason":"urgent deadline","task_name":"high-idem","idempotency_key":"idem-high-1"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest_first.status(), StatusCode::OK);
+    let first_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(rest_first.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(first_json["granted"], true);
+    let lease_id = first_json["lease"]["lease_id"].as_str().unwrap().to_string();
+
+    // 2. Retrying the exact same idempotency_key over REST must replay the existing lease (not 403)
+    let rest_retry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/leases/request")
+                .header("Authorization", "Bearer tok-alice")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"priority":"high","hours":2,"reason":"urgent deadline","task_name":"high-idem","idempotency_key":"idem-high-1"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest_retry.status(), StatusCode::OK);
+    let retry_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(rest_retry.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(retry_json["lease"]["lease_id"], lease_id);
+
+    // 3. Retrying the same idempotency_key over MCP must also replay the existing lease
+    let mcp_retry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("Authorization", "Bearer tok-alice")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"resource_request","arguments":{"priority":"high","hours":2,"reason":"urgent deadline","task_name":"high-idem","idempotency_key":"idem-high-1"}}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mcp_retry.status(), StatusCode::OK);
+    let mcp_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(mcp_retry.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(mcp_json.get("error").is_none(), "unexpected MCP error: {mcp_json}");
+    let text = mcp_json["result"]["content"][0]["text"].as_str().unwrap();
+    let payload: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(payload["lease"]["lease_id"], lease_id);
+
+    // 4. A DIFFERENT idempotency_key from the same user must still be blocked by active/quota check
+    let rest_new = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/leases/request")
+                .header("Authorization", "Bearer tok-alice")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"priority":"high","hours":2,"reason":"second attempt","task_name":"high-idem-2","idempotency_key":"idem-high-2"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest_new.status(), StatusCode::FORBIDDEN);
 }

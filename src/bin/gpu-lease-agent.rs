@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
+use chrono::Utc;
 use clap::{Parser, ValueEnum};
 use tracing::{info, warn};
 
@@ -14,7 +15,8 @@ use gpu_lease::docker_guard::{
 };
 use gpu_lease::model::{ActionPayload, NodeSyncRequest, NodeSyncResponse, Resource};
 use gpu_lease::nvidia::{
-    evict_pids_gracefully, probe_compute_pids, probe_local_gpus_with_telemetry, read_pid_uid,
+    evict_pids_gracefully, probe_compute_pids, probe_local_gpus_with_telemetry_and_docker,
+    read_pid_uid, TelemetryWindowAggregator,
 };
 use gpu_lease::reconcile::{
     build_node_reconcile_plan, plan_gpu_evictions_with_ownership, write_user_env_file,
@@ -60,6 +62,14 @@ struct Cli {
     /// 清场时 SIGUSR1 -> SIGTERM -> SIGKILL 每阶段等待秒数
     #[arg(long, default_value_t = 3)]
     evict_delay_secs: u64,
+
+    /// 优雅停止到期托管 Docker 容器的等待超时（秒，传给 docker stop -t）
+    #[arg(long, env = "GPU_LEASE_DOCKER_STOP_TIMEOUT_SECS", default_value_t = 30)]
+    docker_stop_timeout_secs: u64,
+
+    /// 本地高频 GPU 遥测滑窗聚合窗口（秒，默认 60s 聚合每 5s 采样；设为 0 退回单点快照）
+    #[arg(long, env = "GPU_LEASE_TELEMETRY_WINDOW_SECS", default_value_t = 60)]
+    telemetry_window_secs: u64,
 
     /// 豁免驱逐的 Linux 用户名或 UID（逗号分隔；不传时读取环境变量 GPU_LEASE_EVICT_EXEMPT_USERS，默认 "root"）
     #[arg(long)]
@@ -340,6 +350,7 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("/var/run/docker.sock"));
 
     let guard_state: SharedGuardState = Arc::new(RwLock::new(GuardLeaseSnapshot {
+        node_name: cli.node.clone(),
         allowed_gpus_by_uid: BTreeMap::new(),
         uid_usernames: BTreeMap::new(),
         exempt_uids: resolve_exempt_uids(&evict_exempt_spec),
@@ -366,21 +377,32 @@ async fn main() -> Result<()> {
     // 启动时从 state_dir 恢复曾持有过租约 / 状态文件的用户，确保 agent 重启后仍能收回孤儿权限并清空状态 JSON
     let (mut known_users, mut known_state_users) = seed_known_users_from_state_dir(&cli.state_dir);
     let mut uid_miss_counts: BTreeMap<String, u32> = BTreeMap::new();
+    let mut telemetry_window = TelemetryWindowAggregator::new(
+        i64::try_from(cli.telemetry_window_secs.min(600)).unwrap_or(60),
+    );
+    let mut last_gpu_leases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let stopping_containers: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    let docker_stop_timeout_secs = cli.docker_stop_timeout_secs.clamp(1, 300);
 
     info!(
         node = %cli.node,
         server = %cli.server,
         mode = ?mode,
+        docker_stop_timeout_secs,
+        telemetry_window_secs = cli.telemetry_window_secs.min(600),
         "gpu-lease-agent started"
     );
 
     loop {
         ticker.tick().await;
 
-        let (resources, telemetry) = if cli.mock_gpus > 0 {
+        let (resources, raw_telemetry) = if cli.mock_gpus > 0 {
             (mock_gpu_resources(&cli.node, cli.mock_gpus), BTreeMap::new())
         } else {
-            match probe_local_gpus_with_telemetry(&cli.node) {
+            match probe_local_gpus_with_telemetry_and_docker(
+                &cli.node,
+                Some(&docker_upstream_socket),
+            ) {
                 Ok(pair) => pair,
                 Err(e) => {
                     warn!(error = %e, "probe_local_gpus_with_telemetry failed; retrying next tick");
@@ -388,6 +410,7 @@ async fn main() -> Result<()> {
                 }
             }
         };
+        let telemetry = telemetry_window.record_and_aggregate(Utc::now(), raw_telemetry);
 
         let resp = match http
             .post(&sync_url)
@@ -416,6 +439,30 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
+
+        // 0. 检测租约交接：若某张卡上的活跃租约集合变化，重置该卡滑窗防止旧租期峰值串味
+        let mut current_gpu_leases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for lease in &resp.active_leases {
+            if lease.node == cli.node {
+                for rid in &lease.resource_ids {
+                    current_gpu_leases
+                        .entry(format!("{}:{}", lease.kind, rid))
+                        .or_default()
+                        .insert(lease.lease_id.clone());
+                }
+            }
+        }
+        let all_gpu_keys: BTreeSet<String> = last_gpu_leases
+            .keys()
+            .chain(current_gpu_leases.keys())
+            .cloned()
+            .collect();
+        for key in all_gpu_keys {
+            if last_gpu_leases.get(&key) != current_gpu_leases.get(&key) {
+                telemetry_window.reset_key(&key);
+            }
+        }
+        last_gpu_leases = current_gpu_leases;
 
         // 1. 构建并应用本机 user-<UID>.slice 调谐计划
         let plans = build_node_reconcile_plan(
@@ -449,34 +496,15 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        // 更新 Docker 门禁快照：按内核 UID 索引并记录每张卡租约截止时间（控制面断连后过期租约自动停发新容器）
-        let mut allowed_gpus_by_uid: BTreeMap<u32, BTreeMap<String, chrono::DateTime<chrono::Utc>>> =
-            BTreeMap::new();
-        let mut uid_usernames: BTreeMap<u32, String> = BTreeMap::new();
-        for lease in &resp.active_leases {
-            if lease.node != cli.node || lease.kind != "gpu" || !lease.status.allows_new_open() {
-                continue;
-            }
-            let linux_user = resp
-                .linux_user_map
-                .get(&lease.platform_user)
-                .cloned()
-                .unwrap_or_else(|| lease.platform_user.clone());
-            if let Some(uid) = resolve_local_uid(&linux_user) {
-                uid_usernames.insert(uid, linux_user);
-                let user_gpus = allowed_gpus_by_uid.entry(uid).or_default();
-                for rid in &lease.resource_ids {
-                    user_gpus
-                        .entry(rid.clone())
-                        .and_modify(|exp| {
-                            if lease.expires_at > *exp {
-                                *exp = lease.expires_at;
-                            }
-                        })
-                        .or_insert(lease.expires_at);
-                }
-            }
-        }
+        // 更新 Docker 门禁快照：按内核 UID 索引并记录每张卡租约截止时间（控制面断连后过期租约自动停发新容器；
+        // 处于无人排队软超期的租约已过 expires_at 但仍 allows_new_open，此时以 grace_ends_at 作为有效截止时间）
+        let (allowed_gpus_by_uid, uid_usernames) = build_guard_allowed_gpus_by_uid(
+            &cli.node,
+            &resp.active_leases,
+            &resp.linux_user_map,
+            resp.server_time,
+            resolve_local_uid,
+        );
         if let Ok(mut st) = guard_state.write() {
             st.allowed_gpus_by_uid = allowed_gpus_by_uid;
             st.uid_usernames = uid_usernames;
@@ -567,17 +595,38 @@ async fn main() -> Result<()> {
                 if !eviction.docker_containers.is_empty() {
                     if mode == ReconcileMode::Enforce {
                         for cid in &eviction.docker_containers {
+                            let should_spawn = {
+                                let mut guard = stopping_containers
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                guard.insert(cid.clone())
+                            };
+                            if !should_spawn {
+                                continue;
+                            }
                             warn!(
                                 container_id = %cid,
-                                "stopping expired managed Docker GPU container"
+                                timeout_secs = docker_stop_timeout_secs,
+                                "scheduling async stop for expired managed Docker GPU container"
                             );
-                            if let Err(e) = stop_docker_container(
-                                &docker_upstream_socket,
-                                cid,
-                                cli.evict_delay_secs.max(5),
-                            ) {
-                                warn!(container_id = %cid, error = %e, "failed to stop Docker container");
-                            }
+                            let sock = docker_upstream_socket.clone();
+                            let cid_owned = cid.clone();
+                            let tracker = Arc::clone(&stopping_containers);
+                            tokio::task::spawn_blocking(move || {
+                                if let Err(e) = stop_docker_container(
+                                    &sock,
+                                    &cid_owned,
+                                    docker_stop_timeout_secs,
+                                ) {
+                                    warn!(
+                                        container_id = %cid_owned,
+                                        error = %e,
+                                        "failed to stop Docker container"
+                                    );
+                                }
+                                let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.remove(&cid_owned);
+                            });
                         }
                     } else {
                         warn!(
@@ -600,6 +649,53 @@ impl PlanDisplay for gpu_lease::reconcile::UserSlicePlan {
     fn allowed_gpus_display(&self) -> &[String] {
         &self.allowed_ids
     }
+}
+
+fn build_guard_allowed_gpus_by_uid<F>(
+    node: &str,
+    active_leases: &[gpu_lease::model::Lease],
+    linux_user_map: &BTreeMap<String, String>,
+    server_time: chrono::DateTime<chrono::Utc>,
+    mut resolve_uid: F,
+) -> (
+    BTreeMap<u32, BTreeMap<String, chrono::DateTime<chrono::Utc>>>,
+    BTreeMap<u32, String>,
+)
+where
+    F: FnMut(&str) -> Option<u32>,
+{
+    let mut allowed_gpus_by_uid: BTreeMap<u32, BTreeMap<String, chrono::DateTime<chrono::Utc>>> =
+        BTreeMap::new();
+    let mut uid_usernames: BTreeMap<u32, String> = BTreeMap::new();
+    for lease in active_leases {
+        if lease.node != node || lease.kind != "gpu" || !lease.status.allows_new_open() {
+            continue;
+        }
+        let linux_user = linux_user_map
+            .get(&lease.platform_user)
+            .cloned()
+            .unwrap_or_else(|| lease.platform_user.clone());
+        let effective_deadline = if lease.expires_at <= server_time {
+            lease.grace_ends_at
+        } else {
+            lease.expires_at
+        };
+        if let Some(uid) = resolve_uid(&linux_user) {
+            uid_usernames.insert(uid, linux_user);
+            let user_gpus = allowed_gpus_by_uid.entry(uid).or_default();
+            for rid in &lease.resource_ids {
+                user_gpus
+                    .entry(rid.clone())
+                    .and_modify(|exp| {
+                        if effective_deadline > *exp {
+                            *exp = effective_deadline;
+                        }
+                    })
+                    .or_insert(effective_deadline);
+            }
+        }
+    }
+    (allowed_gpus_by_uid, uid_usernames)
 }
 
 #[cfg(test)]
@@ -774,5 +870,115 @@ mod tests {
         assert_eq!(state_json["leases"], serde_json::json!([]));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_guard_allowed_gpus_by_uid_handles_soft_overrun_and_normal_leases() {
+        use gpu_lease::model::{Lease, LeaseStatus, Priority, ShareMode};
+
+        let server_time = chrono::Utc::now();
+        let make_lease = |id: &str,
+                          user: &str,
+                          node: &str,
+                          kind: &str,
+                          rids: &[&str],
+                          status: LeaseStatus,
+                          expires_at: chrono::DateTime<chrono::Utc>,
+                          grace_ends_at: chrono::DateTime<chrono::Utc>| {
+            Lease {
+                lease_id: id.into(),
+                platform_user: user.into(),
+                node: node.into(),
+                kind: kind.into(),
+                resource_ids: rids.iter().map(|s| (*s).to_string()).collect(),
+                priority: Priority::Normal,
+                share_mode: ShareMode::Exclusive,
+                vram_gb: None,
+                status,
+                task_name: "test".into(),
+                created_at: server_time - chrono::Duration::hours(1),
+                expires_at,
+                grace_ends_at,
+            }
+        };
+
+        let normal_exp = server_time + chrono::Duration::minutes(30);
+        let normal_grace = server_time + chrono::Duration::minutes(40);
+        let overrun_exp = server_time - chrono::Duration::minutes(5);
+        let overrun_grace = server_time + chrono::Duration::minutes(10);
+
+        let leases = vec![
+            // Normal Active lease: deadline must stay fail-closed on expires_at
+            make_lease(
+                "l1",
+                "alice",
+                "node-1",
+                "gpu",
+                &["0"],
+                LeaseStatus::Active,
+                normal_exp,
+                normal_grace,
+            ),
+            // Soft-overrun ExpiringSoon lease (expires_at <= server_time): must use grace_ends_at
+            make_lease(
+                "l2",
+                "bob",
+                "node-1",
+                "gpu",
+                &["1"],
+                LeaseStatus::ExpiringSoon,
+                overrun_exp,
+                overrun_grace,
+            ),
+            // GracePeriod lease (allows_new_open == false): must be excluded
+            make_lease(
+                "l3",
+                "carol",
+                "node-1",
+                "gpu",
+                &["2"],
+                LeaseStatus::GracePeriod,
+                overrun_exp,
+                overrun_grace,
+            ),
+            // Other node / non-gpu leases: must be excluded
+            make_lease(
+                "l4",
+                "alice",
+                "node-2",
+                "gpu",
+                &["0"],
+                LeaseStatus::Active,
+                normal_exp,
+                normal_grace,
+            ),
+            make_lease(
+                "l5",
+                "alice",
+                "node-1",
+                "cpu",
+                &["0"],
+                LeaseStatus::Active,
+                normal_exp,
+                normal_grace,
+            ),
+        ];
+
+        let mut user_map = BTreeMap::new();
+        user_map.insert("bob".into(), "bob_linux".into());
+
+        let (allowed, usernames) =
+            build_guard_allowed_gpus_by_uid("node-1", &leases, &user_map, server_time, |u| match u {
+                "alice" => Some(1001),
+                "bob_linux" => Some(1002),
+                "carol" => Some(1003),
+                _ => None,
+            });
+
+        assert_eq!(allowed.get(&1001).and_then(|m| m.get("0")), Some(&normal_exp));
+        assert_eq!(allowed.get(&1002).and_then(|m| m.get("1")), Some(&overrun_grace));
+        assert!(!allowed.contains_key(&1003));
+        assert_eq!(usernames.get(&1001).map(String::as_str), Some("alice"));
+        assert_eq!(usernames.get(&1002).map(String::as_str), Some("bob_linux"));
     }
 }

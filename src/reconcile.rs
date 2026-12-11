@@ -261,7 +261,10 @@ where
         if lease.node != node
             || lease.kind != "gpu"
             || matches!(lease.status, LeaseStatus::Released | LeaseStatus::Queued)
-            || now >= lease.grace_ends_at
+            || (matches!(
+                lease.status,
+                LeaseStatus::GracePeriod | LeaseStatus::Preempted
+            ) && now >= lease.grace_ends_at)
         {
             continue;
         }
@@ -321,15 +324,9 @@ where
                     protected_pids.insert(process.pid);
                 }
             }
-            Some(ProcessOwnership::Unknown) => {
-                // 明确归属未知（读 cgroup/UID 失败）一律保守保护，避免误杀
+            Some(ProcessOwnership::Unknown) | None => {
+                // 明确归属未知或无法解析 PID 归属（/proc 竞态、Docker 抖动等）一律保守保护，避免误杀
                 protected_pids.insert(process.pid);
-            }
-            None => {
-                // 无法解析 PID 归属且该卡有合法租约时保守放行，避免误杀
-                if held_gpus.contains(process.gpu_id.as_str()) {
-                    protected_pids.insert(process.pid);
-                }
             }
         }
     }

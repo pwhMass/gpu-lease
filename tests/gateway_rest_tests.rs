@@ -726,3 +726,208 @@ async fn human_contested_override_requires_reason_and_extends_waiter_ttl() {
     assert_eq!(overridden["extended_waiters"], 1);
     assert_eq!(overridden["renew_reason"], "agreed with Bob, 95% done");
 }
+
+#[tokio::test]
+async fn me_exposes_node_bindings_and_default_zero_quota_is_unlimited() {
+    let store = store();
+    for i in 0..5 {
+        seed(&store, "alpha", "gpu", &i.to_string(), "a");
+    }
+    seed(&store, "beta", "gpu", "0", "a");
+    let app = build_router(AppState::new(store));
+
+    // Default user created via /api/admin/users has max_concurrent = 0 (unlimited)
+    post(
+        &app,
+        "/api/admin/users",
+        ADMIN,
+        json!({"platform_user": "charlie", "token": "charlie-tok"}),
+        StatusCode::OK,
+    )
+    .await;
+
+    post(
+        &app,
+        "/api/admin/bindings",
+        ADMIN,
+        json!({"platform_user": "charlie", "node": "alpha", "linux_username": "charlie_linux"}),
+        StatusCode::OK,
+    )
+    .await;
+
+    let me = get(&app, "/api/me", "Bearer charlie-tok").await;
+    assert_eq!(me["platform_user"], "charlie");
+    assert_eq!(me["max_concurrent"], 0);
+    assert_eq!(
+        me["node_bindings"],
+        json!([
+            {"node": "alpha", "linux_username": "charlie_linux", "is_explicit": true},
+            {"node": "beta", "linux_username": "charlie", "is_explicit": false}
+        ])
+    );
+
+    let admin_bindings = get(&app, "/api/admin/bindings?user=charlie", ADMIN).await;
+    assert_eq!(
+        admin_bindings["bindings"],
+        json!([
+            {"platform_user": "charlie", "node": "alpha", "linux_username": "charlie_linux"}
+        ])
+    );
+
+    // Charlie can hold 5 concurrent leases without hitting the old default 4-lease quota
+    for i in 0..5 {
+        let granted = post(
+            &app,
+            LEASES,
+            "Bearer charlie-tok",
+            json!({"preferred_node": "alpha", "resource_ids": [i.to_string()]}),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(granted["granted"], true, "lease {i} should be granted");
+    }
+}
+
+#[tokio::test]
+async fn long_lease_dynamic_contested_budget_and_168h_queue_ttl() {
+    let st = store();
+    let now = Utc::now();
+    st.record_node_heartbeat("alpha", now).unwrap();
+    seed(&st, "alpha", "gpu", "0", "sw0");
+    let app = build_router(AppState::new(st));
+
+    // Alice requests a 24h lease -> dynamic contested budget = max(2h, 24h * 25%) = 6h
+    let a = post(
+        &app,
+        "/api/leases/request",
+        ALICE,
+        json!({"preferred_node":"alpha","resource_ids":["0"],"hours":24.0}),
+        StatusCode::OK,
+    )
+    .await;
+    let a_id = a["lease"]["lease_id"].as_str().unwrap();
+
+    // Queue TTL > 168h is rejected; 168h is accepted
+    let too_long = post(
+        &app,
+        "/api/leases/request",
+        BOB,
+        json!({"preferred_node":"alpha","resource_ids":["0"],"wait_if_busy":true,"queue_ttl_hours":169.0}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(too_long["error"]
+        .as_str()
+        .unwrap()
+        .contains("queue_ttl_hours must be <= 168"));
+
+    let b = post(
+        &app,
+        "/api/leases/request",
+        BOB,
+        json!({"preferred_node":"alpha","resource_ids":["0"],"wait_if_busy":true,"queue_ttl_hours":168.0}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(b["queued"], true);
+
+    // Alice renews +4h then +2h = 6h total (within dynamic 6h budget)
+    let r1 = post(
+        &app,
+        &format!("/api/leases/{a_id}/renew"),
+        ALICE,
+        json!({"add_hours": 4.0}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(r1["contested"], true);
+    assert_eq!(r1["contested_renew_used_hours"], 4.0);
+    assert_eq!(r1["contested_renew_remaining_hours"], 2.0);
+    assert_eq!(r1["extended_waiters"], 1);
+
+    let r2 = post(
+        &app,
+        &format!("/api/leases/{a_id}/renew"),
+        ALICE,
+        json!({"add_hours": 2.0}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(r2["contested_renew_used_hours"], 6.0);
+    assert_eq!(r2["contested_renew_remaining_hours"], 0.0);
+
+    // Exceeding 6h without force_contested is rejected
+    let blocked = post(
+        &app,
+        &format!("/api/leases/{a_id}/renew"),
+        ALICE,
+        json!({"add_hours": 1.0}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let err = blocked["error"].as_str().unwrap();
+    assert!(err.contains("contested finishing budget is exceeded"));
+    assert!(err.contains("6.00h max"));
+
+    // Web UI human override with non-empty reason still works beyond 6h
+    let overridden = post(
+        &app,
+        &format!("/api/leases/{a_id}/renew"),
+        ALICE,
+        json!({"add_hours": 2.0, "force_contested": true, "reason": "final epoch, synced with Bob"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(overridden["contested"], true);
+    assert_eq!(overridden["contested_renew_used_hours"], 8.0);
+    assert_eq!(overridden["contested_renew_remaining_hours"], 0.0);
+    assert_eq!(overridden["extended_waiters"], 1);
+}
+
+#[tokio::test]
+async fn api_renew_rejects_subsecond_add_hours_rounding_to_zero() {
+    let store = store();
+    seed(&store, "alpha", "gpu", "0", "a");
+    let state = AppState::new(store);
+    let app = build_router(state.clone());
+
+    let created = post(
+        &app,
+        LEASES,
+        ALICE,
+        json!({"preferred_node":"alpha","resource_ids":["0"],"hours":2.0,"task_name":"zero-round-test"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(created["granted"], true);
+    let id = created["lease"]["lease_id"].as_str().unwrap();
+    let orig_exp: chrono::DateTime<Utc> = created["lease"]["expires_at"].as_str().unwrap().parse().unwrap();
+
+    for tiny in [-0.0001_f64, 0.0, 0.0001] {
+        let err = post(
+            &app,
+            &format!("/api/leases/{id}/renew"),
+            ALICE,
+            json!({"add_hours": tiny}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert!(
+            err["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("rounds to 0 seconds"),
+            "unexpected error for add_hours={tiny}: {err}"
+        );
+    }
+
+    // Verify expires_at was not modified or extended by +60s
+    let after = state
+        .store
+        .lock()
+        .unwrap()
+        .get_lease(id)
+        .unwrap()
+        .expect("lease still present");
+    assert_eq!(after.expires_at, orig_exp);
+}

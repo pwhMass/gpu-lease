@@ -1,10 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 
+use crate::docker_guard::{
+    infer_docker_container_display_user, inspect_docker_container_meta,
+    read_pid_docker_container_id, DockerContainerMeta,
+};
 use crate::model::{Resource, ResourceProcessView, ResourceTelemetry};
 use crate::reconcile::ReconcileMode;
 
@@ -67,20 +74,46 @@ pub fn probe_local_gpus(node: &str) -> Result<Vec<Resource>> {
         .collect())
 }
 
-/// 采集本机 NVIDIA GPU 列表 + 拓扑分组 + 实时显存/利用率/计算进程（纯只读观测）
+/// 采集本机 NVIDIA GPU 列表 + 拓扑分组 + 实时显存/利用率/计算进程（纯只读观测，默认穿透 `/var/run/docker.sock`）
 pub fn probe_local_gpus_with_telemetry(
     node: &str,
 ) -> Result<(Vec<Resource>, BTreeMap<String, ResourceTelemetry>)> {
-    let list_out = Command::new("nvidia-smi")
+    probe_local_gpus_with_telemetry_and_docker(node, Some(Path::new("/var/run/docker.sock")))
+}
+
+/// 采集本机 NVIDIA GPU 列表 + 拓扑分组 + 实时显存/利用率/计算进程，并按需穿透 Docker 容器归属
+pub fn probe_local_gpus_with_telemetry_and_docker(
+    node: &str,
+    docker_socket: Option<&Path>,
+) -> Result<(Vec<Resource>, BTreeMap<String, ResourceTelemetry>)> {
+    let list_out = match Command::new("nvidia-smi")
         .args([
-            "--query-gpu=index,uuid,name,memory.total,memory.used,utilization.gpu",
+            "--query-gpu=index,uuid,name,memory.total,memory.used,utilization.gpu,utilization.memory",
             "--format=csv,noheader,nounits",
         ])
         .output()
-        .context("failed to execute nvidia-smi --query-gpu")?;
-    if !list_out.status.success() {
-        anyhow::bail!("nvidia-smi --query-gpu failed: {}", list_out.status);
-    }
+    {
+        Ok(out) if out.status.success() => out,
+        Ok(failed_7col) => {
+            tracing::warn!(
+                status = %failed_7col.status,
+                stderr = %String::from_utf8_lossy(&failed_7col.stderr).trim(),
+                "nvidia-smi 7-column query (with utilization.memory) failed; falling back to 6-column query"
+            );
+            let fallback = Command::new("nvidia-smi")
+                .args([
+                    "--query-gpu=index,uuid,name,memory.total,memory.used,utilization.gpu",
+                    "--format=csv,noheader,nounits",
+                ])
+                .output()
+                .context("failed to execute fallback nvidia-smi --query-gpu")?;
+            if !fallback.status.success() {
+                anyhow::bail!("nvidia-smi --query-gpu failed: {}", fallback.status);
+            }
+            fallback
+        }
+        Err(e) => return Err(e).context("failed to execute nvidia-smi --query-gpu"),
+    };
     let (infos, mut telemetry_by_idx) =
         parse_gpu_telemetry_list(&String::from_utf8_lossy(&list_out.stdout));
 
@@ -105,11 +138,39 @@ pub fn probe_local_gpus_with_telemetry(
         .output()
     {
         if app_out.status.success() {
-            let uid_names = read_passwd_uid_map();
+            let mut uid_cache: BTreeMap<u32, Option<String>> = read_passwd_uid_map()
+                .into_iter()
+                .map(|(uid, name)| (uid, Some(name)))
+                .collect();
+            let mut docker_meta_cache: BTreeMap<String, Option<DockerContainerMeta>> =
+                BTreeMap::new();
             let by_gpu = parse_compute_app_views(
                 &String::from_utf8_lossy(&app_out.stdout),
                 &uuid_to_idx,
-                |pid| read_pid_uid(pid).and_then(|uid| uid_names.get(&uid).cloned()),
+                |pid| {
+                    if let Some(container_id) = read_pid_docker_container_id(pid) {
+                        let meta = docker_meta_cache
+                            .entry(container_id.clone())
+                            .or_insert_with(|| {
+                                docker_socket
+                                    .and_then(|sock| inspect_docker_container_meta(sock, &container_id))
+                            })
+                            .clone()
+                            .unwrap_or_default();
+                        return Some(infer_docker_container_display_user(
+                            &container_id,
+                            &meta,
+                            |src_path| {
+                                let uid = std::fs::metadata(src_path).ok()?.uid();
+                                if uid == 0 {
+                                    return None;
+                                }
+                                resolve_uid_name_cached(uid, &mut uid_cache)
+                            },
+                        ));
+                    }
+                    read_pid_uid(pid).and_then(|uid| resolve_uid_name_cached(uid, &mut uid_cache))
+                },
             );
             for (idx, procs) in by_gpu {
                 if let Some(tel) = telemetry_by_idx.get_mut(&idx) {
@@ -154,6 +215,29 @@ pub fn read_passwd_uid_map() -> BTreeMap<u32, String> {
         .unwrap_or_default()
 }
 
+/// 优先从本地 `/etc/passwd` 缓存解析 UID；未命中时回退 `getent passwd <uid>` 兼容 LDAP/SSSD 用户
+fn resolve_uid_name_cached(uid: u32, cache: &mut BTreeMap<u32, Option<String>>) -> Option<String> {
+    if let Some(cached) = cache.get(&uid) {
+        return cached.clone();
+    }
+    let resolved = Command::new("getent")
+        .args(["passwd", &uid.to_string()])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let raw = String::from_utf8_lossy(&o.stdout);
+            raw.lines()
+                .next()
+                .and_then(|line| line.split(':').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    cache.insert(uid, resolved.clone());
+    resolved
+}
+
 pub fn parse_passwd_uid_map(passwd: &str) -> BTreeMap<u32, String> {
     let mut map = BTreeMap::new();
     for line in passwd.lines() {
@@ -191,12 +275,21 @@ pub fn parse_gpu_telemetry_list(csv: &str) -> (Vec<GpuInfo>, BTreeMap<String, Re
             name: parts[2].clone(),
             vram_gb: ((u64::from(total_mib) + 512) / 1024) as u32,
         });
+        let mem_util_pct = parts
+            .get(6)
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|v| v.min(100));
+        let clamped_gpu_util = util_pct.min(100);
         telemetry.insert(
             idx,
             ResourceTelemetry {
                 mem_used_mib: used_mib,
                 mem_total_mib: total_mib,
-                gpu_util_pct: util_pct.min(100),
+                gpu_util_pct: clamped_gpu_util,
+                max_gpu_util_pct: Some(clamped_gpu_util),
+                mem_util_pct,
+                max_mem_util_pct: mem_util_pct,
+                window_samples: Some(1),
                 processes: Vec::new(),
             },
         );
@@ -204,13 +297,105 @@ pub fn parse_gpu_telemetry_list(csv: &str) -> (Vec<GpuInfo>, BTreeMap<String, Re
     (infos, telemetry)
 }
 
+#[derive(Debug, Clone)]
+struct TelemetrySamplePoint {
+    ts: DateTime<Utc>,
+    gpu_util_pct: u32,
+    mem_util_pct: Option<u32>,
+}
+
+/// 高频本地滑窗遥测聚合器（如每 5s 采样一次，聚合最近 60s 内的均值与峰值，避免 1 分钟瞬时快照踩空）
+#[derive(Debug, Default)]
+pub struct TelemetryWindowAggregator {
+    window_secs: i64,
+    history: BTreeMap<String, VecDeque<TelemetrySamplePoint>>,
+}
+
+impl TelemetryWindowAggregator {
+    const MAX_POINTS_PER_GPU: usize = 128;
+
+    pub fn new(window_secs: i64) -> Self {
+        Self {
+            window_secs: window_secs.clamp(0, 600),
+            history: BTreeMap::new(),
+        }
+    }
+
+    /// 清空指定 GPU 的滑窗历史（例如租约交接时防止旧租期峰值串味到新租期）
+    pub fn reset_key(&mut self, key: &str) {
+        self.history.remove(key);
+    }
+
+    /// 推入最新一次采样并输出聚合后的遥测：`mem_used_mib` 与 `processes` 严格保持最新快照，
+    /// `gpu_util_pct` / `mem_util_pct` 取窗口均值，`max_gpu_util_pct` / `max_mem_util_pct` 取窗口峰值。
+    pub fn record_and_aggregate(
+        &mut self,
+        now: DateTime<Utc>,
+        latest: BTreeMap<String, ResourceTelemetry>,
+    ) -> BTreeMap<String, ResourceTelemetry> {
+        if self.window_secs <= 0 {
+            return latest;
+        }
+        self.history.retain(|k, _| latest.contains_key(k));
+
+        let mut out = BTreeMap::new();
+        for (key, mut tel) in latest {
+            let q = self.history.entry(key.clone()).or_default();
+            while q.back().is_some_and(|p| p.ts > now) {
+                q.pop_back();
+            }
+            q.push_back(TelemetrySamplePoint {
+                ts: now,
+                gpu_util_pct: tel.gpu_util_pct.min(100),
+                mem_util_pct: tel.mem_util_pct.map(|v| v.min(100)),
+            });
+            while q.len() > Self::MAX_POINTS_PER_GPU
+                || q.front()
+                    .is_some_and(|p| (now - p.ts).num_seconds() > self.window_secs)
+            {
+                if q.len() <= 1 {
+                    break;
+                }
+                q.pop_front();
+            }
+
+            let count = q.len() as u32;
+            let mut sum_gpu: u64 = 0;
+            let mut max_gpu: u32 = 0;
+            let mut sum_mem: u64 = 0;
+            let mut cnt_mem: u64 = 0;
+            let mut max_mem: u32 = 0;
+            for p in q.iter() {
+                sum_gpu += u64::from(p.gpu_util_pct);
+                max_gpu = max_gpu.max(p.gpu_util_pct);
+                if let Some(m) = p.mem_util_pct {
+                    sum_mem += u64::from(m);
+                    cnt_mem += 1;
+                    max_mem = max_mem.max(m);
+                }
+            }
+            let avg_gpu = ((sum_gpu as f64) / (count.max(1) as f64)).round() as u32;
+            tel.gpu_util_pct = avg_gpu.min(100);
+            tel.max_gpu_util_pct = Some(max_gpu.min(100));
+            if cnt_mem > 0 {
+                let avg_mem = ((sum_mem as f64) / (cnt_mem as f64)).round() as u32;
+                tel.mem_util_pct = Some(avg_mem.min(100));
+                tel.max_mem_util_pct = Some(max_mem.min(100));
+            }
+            tel.window_samples = Some(count);
+            out.insert(key, tel);
+        }
+        out
+    }
+}
+
 pub fn parse_compute_app_views<F>(
     csv: &str,
     uuid_to_idx: &BTreeMap<String, String>,
-    resolve_pid_user: F,
+    mut resolve_pid_user: F,
 ) -> BTreeMap<String, Vec<ResourceProcessView>>
 where
-    F: Fn(u32) -> Option<String>,
+    F: FnMut(u32) -> Option<String>,
 {
     let mut by_gpu: BTreeMap<String, Vec<ResourceProcessView>> = BTreeMap::new();
     for line in csv.lines() {
@@ -515,5 +700,77 @@ GPU3    SYS     SYS     PIX      X      32-63
         assert_eq!(groups.get("0"), groups.get("1"));
         assert_eq!(groups.get("2"), groups.get("3"));
         assert_ne!(groups.get("0"), groups.get("2"));
+    }
+
+    #[test]
+    fn test_parse_gpu_telemetry_list_supports_6_and_7_columns_and_na() {
+        let csv = "\
+0, GPU-aaa, NVIDIA RTX 5060 Ti, 16311, 10240, 42, 18
+1, GPU-bbb, NVIDIA RTX 5060 Ti, 16311, 512, 0, [N/A]
+2, GPU-ccc, NVIDIA RTX 4090, 24576, 8000, 75
+";
+        let (infos, tels) = parse_gpu_telemetry_list(csv);
+        assert_eq!(infos.len(), 3);
+        assert_eq!(tels["0"].gpu_util_pct, 42);
+        assert_eq!(tels["0"].max_gpu_util_pct, Some(42));
+        assert_eq!(tels["0"].mem_util_pct, Some(18));
+        assert_eq!(tels["0"].max_mem_util_pct, Some(18));
+        assert_eq!(tels["1"].mem_util_pct, None);
+        assert_eq!(tels["2"].gpu_util_pct, 75);
+        assert_eq!(tels["2"].mem_util_pct, None);
+    }
+
+    #[test]
+    fn test_telemetry_window_aggregator_captures_short_burst_and_expires_old_samples() {
+        let mut agg = TelemetryWindowAggregator::new(60);
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+
+        let make = |gpu: u32, mem_u: Option<u32>, mem_mib: u32, procs: Vec<u32>| {
+            let mut map = BTreeMap::new();
+            map.insert(
+                "gpu:0".to_string(),
+                ResourceTelemetry {
+                    mem_used_mib: mem_mib,
+                    mem_total_mib: 24576,
+                    gpu_util_pct: gpu,
+                    max_gpu_util_pct: Some(gpu),
+                    mem_util_pct: mem_u,
+                    max_mem_util_pct: mem_u,
+                    window_samples: Some(1),
+                    processes: procs
+                        .into_iter()
+                        .map(|pid| ResourceProcessView {
+                            pid,
+                            user: Some("alice".into()),
+                            used_mem_mib: mem_mib,
+                            process_name: "python".into(),
+                        })
+                        .collect(),
+                },
+            );
+            map
+        };
+
+        // 0s: short compute burst (gpu=90%, mem_util=30%)
+        let r0 = agg.record_and_aggregate(t0, make(90, Some(30), 12000, vec![101]));
+        assert_eq!(r0["gpu:0"].gpu_util_pct, 90);
+        assert_eq!(r0["gpu:0"].max_gpu_util_pct, Some(90));
+        assert_eq!(r0["gpu:0"].window_samples, Some(1));
+
+        // 5s..15s: 0% snapshots while VRAM still held (simulates intermittent burst)
+        let _ = agg.record_and_aggregate(t0 + chrono::Duration::seconds(5), make(0, Some(0), 12000, vec![101]));
+        let r2 = agg.record_and_aggregate(t0 + chrono::Duration::seconds(10), make(0, Some(0), 12000, vec![]));
+        // Mean is (90+0+0)/3 = 30, peak is still 90, latest processes is strictly latest (empty!)
+        assert_eq!(r2["gpu:0"].gpu_util_pct, 30);
+        assert_eq!(r2["gpu:0"].max_gpu_util_pct, Some(90));
+        assert_eq!(r2["gpu:0"].max_mem_util_pct, Some(30));
+        assert_eq!(r2["gpu:0"].window_samples, Some(3));
+        assert!(r2["gpu:0"].processes.is_empty());
+
+        // 70s later: t0 burst expired (>60s), window only has recent 0% sample
+        let r3 = agg.record_and_aggregate(t0 + chrono::Duration::seconds(75), make(0, Some(0), 12000, vec![]));
+        assert_eq!(r3["gpu:0"].gpu_util_pct, 0);
+        assert_eq!(r3["gpu:0"].max_gpu_util_pct, Some(0));
+        assert_eq!(r3["gpu:0"].window_samples, Some(1));
     }
 }

@@ -1,0 +1,1271 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Admin GPU 利用效率看板 · gpu-lease</title>
+  <style>
+    :root {
+      --bg: #090e1a;
+      --bg-elev: #111827;
+      --card: #131c2e;
+      --card-inner: #0d1424;
+      --border: #23304a;
+      --border-soft: rgba(148, 163, 184, 0.14);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --cyan: #06b6d4;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a855f7;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Roboto, sans-serif;
+      background:
+        radial-gradient(900px 420px at 10% -10%, rgba(168, 85, 247, 0.14), transparent 60%),
+        radial-gradient(700px 360px at 95% -5%, rgba(6, 182, 212, 0.10), transparent 55%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 24px;
+      border-bottom: 1px solid var(--border-soft);
+      background: rgba(9, 14, 26, 0.88);
+      backdrop-filter: blur(12px);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .brand-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      background: var(--purple);
+      box-shadow: 0 0 10px rgba(168, 85, 247, 0.75);
+    }
+    h1 { margin: 0; font-size: 16.5px; font-weight: 650; }
+    .back-link {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 12.5px;
+      padding: 4px 10px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--card-inner);
+    }
+    .back-link:hover { color: var(--text); border-color: var(--accent); }
+    .auth-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .user-pill {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.12);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+    }
+    .user-pill.err {
+      background: rgba(239, 68, 68, 0.14);
+      color: #fca5a5;
+      border-color: rgba(239, 68, 68, 0.3);
+    }
+    input, select, button {
+      background: var(--card-inner);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 11px;
+      font-size: 13px;
+      font-family: inherit;
+      transition: border-color .15s, background .15s, filter .15s;
+    }
+    input:focus, select:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.16);
+    }
+    button {
+      cursor: pointer;
+      background: linear-gradient(180deg, #2563eb, #1d4ed8);
+      border-color: #3b82f6;
+      font-weight: 500;
+    }
+    button:hover:not(:disabled) { filter: brightness(1.1); }
+    button.secondary { background: #1e293b; border-color: #334155; color: #e2e8f0; }
+    button.sm { padding: 5px 10px; font-size: 12px; border-radius: 6px; }
+
+    main {
+      max-width: 1280px;
+      margin: 20px auto;
+      padding: 0 20px 56px;
+      display: grid;
+      gap: 16px;
+    }
+    section {
+      background: var(--card);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      min-width: 0;
+    }
+    .gate-card {
+      max-width: 560px;
+      margin: 48px auto;
+      text-align: center;
+      padding: 28px 24px;
+      border-color: rgba(168, 85, 247, 0.35);
+    }
+    .gate-title { font-size: 17px; font-weight: 650; margin: 0 0 8px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .b-free { background: rgba(34,197,94,.16); color: #4ade80; }
+    .b-shared { background: rgba(6,182,212,.18); color: #22d3ee; }
+    .b-active { background: rgba(56,189,248,.16); color: var(--accent); }
+    .b-spot { background: rgba(168,85,247,.18); color: #d8b4fe; }
+    .b-warn { background: rgba(245,158,11,.18); color: #fbbf24; }
+    .b-danger { background: rgba(239,68,68,.18); color: #f87171; }
+    .b-rel { background: rgba(148,163,184,.14); color: var(--muted); }
+
+    .admin-toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .seg-group {
+      display: inline-flex;
+      background: var(--card-inner);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .seg-btn {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 5px 10px;
+      font-size: 12px;
+      border-radius: 6px;
+      font-weight: 500;
+    }
+    .seg-btn:hover { color: var(--text); filter: none; }
+    .seg-btn.active {
+      background: rgba(56, 189, 248, 0.2);
+      color: #e0f2fe;
+      box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 1100px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    @media (max-width: 640px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .kpi-card {
+      background: var(--card);
+      border: 1px solid var(--border-soft);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .kpi-title { font-size: 12px; color: var(--muted); }
+    .kpi-val { font-size: 22px; font-weight: 700; letter-spacing: -0.3px; line-height: 1.15; }
+    .kpi-sub { font-size: 11px; color: var(--muted); line-height: 1.35; }
+    .kpi-bar { height: 5px; width: 100%; background: #1e293b; border-radius: 999px; overflow: hidden; }
+    .kpi-bar-fill { height: 100%; border-radius: 999px; transition: width .25s ease; }
+
+    .insights-box {
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 10px;
+      padding: 11px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .insights-title { font-size: 12.5px; font-weight: 600; color: var(--accent); }
+    .insights-list { margin: 0; padding-left: 18px; font-size: 13px; color: #dbeafe; display: flex; flex-direction: column; gap: 3px; }
+
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .panel-title { font-size: 14px; font-weight: 600; }
+    .chart-legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); }
+    .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+    .legend-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+
+    .svg-chart-wrap { position: relative; width: 100%; }
+    .svg-tooltip {
+      position: absolute;
+      pointer-events: none;
+      z-index: 15;
+      background: rgba(9, 14, 26, 0.96);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: var(--text);
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5);
+      min-width: 180px;
+      display: none;
+    }
+
+    .heatmap-grid {
+      display: grid;
+      grid-template-columns: repeat(24, minmax(0, 1fr));
+      gap: 4px;
+    }
+    @media (max-width: 780px) { .heatmap-grid { grid-template-columns: repeat(12, minmax(0, 1fr)); } }
+    .heat-cell {
+      border-radius: 6px;
+      padding: 8px 2px;
+      text-align: center;
+      border: 1px solid rgba(148, 163, 184, 0.14);
+      cursor: default;
+      transition: transform .1s, border-color .15s;
+    }
+    .heat-cell:hover { transform: translateY(-2px); border-color: var(--accent); }
+    .heat-hr { font-size: 10.5px; color: var(--muted); display: block; }
+    .heat-val { font-size: 11px; font-weight: 650; display: block; margin-top: 2px; }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    @media (max-width: 960px) { .grid-2 { grid-template-columns: minmax(0, 1fr); } }
+
+    .rank-list { display: flex; flex-direction: column; gap: 9px; max-height: 360px; overflow-y: auto; padding-right: 2px; }
+    .rank-item {
+      background: var(--card-inner);
+      border: 1px solid var(--border-soft);
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .rank-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }
+    .stack-bar {
+      height: 8px;
+      width: 100%;
+      background: #1e293b;
+      border-radius: 999px;
+      overflow: hidden;
+      display: flex;
+    }
+    .stack-seg-active { background: var(--green); height: 100%; }
+    .stack-seg-vram-idle { background: var(--amber); height: 100%; }
+    .stack-seg-spot-idle { background: #818cf8; height: 100%; }
+    .stack-seg-empty { background: #475569; height: 100%; }
+    .rank-meta { font-size: 11.5px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; }
+
+    .table-wrap { width: 100%; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border-soft); vertical-align: middle; }
+    th { color: var(--muted); font-weight: 500; font-size: 12px; white-space: nowrap; }
+    tbody tr:hover { background: rgba(148, 163, 184, 0.04); }
+    tbody tr.lease-row-active {
+      background: rgba(56, 189, 248, 0.055);
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    tbody tr.lease-row-active:hover { background: rgba(56, 189, 248, 0.09); }
+    tbody tr.lease-row-clickable { cursor: pointer; }
+    tbody tr.lease-row-expanded { background: rgba(56, 189, 248, 0.08); }
+    tbody tr.lease-detail-row:hover { background: transparent; }
+    tbody tr.lease-detail-row td { padding: 0 8px 14px 8px; border-bottom: 1px solid var(--border); }
+    .lease-caret {
+      display: inline-block;
+      width: 14px;
+      color: var(--accent);
+      font-size: 12px;
+      transition: transform .15s ease;
+    }
+    .lease-detail-card {
+      margin-top: 4px;
+      background: var(--card-inner);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .lease-detail-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .lease-detail-meta {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      background: rgba(148, 163, 184, 0.1);
+      padding: 2px 5px;
+      border-radius: 4px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <h1>GPU 利用效率看板</h1>
+      <span class="badge b-spot">ADMIN ONLY</span>
+      <a href="/" class="back-link">← 返回主面板</a>
+    </div>
+    <div class="auth-bar">
+      <span id="whoami" class="user-pill">未登录</span>
+      <input id="tokenInput" type="password" placeholder="Admin API Token" style="width:210px" onkeydown="if(event.key==='Enter')saveToken()" />
+      <button onclick="saveToken()">连接</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="gateCard" class="gate-card">
+      <div id="gateTitle" class="gate-title">需要 Admin 权限访问</div>
+      <div id="gateMsg" class="muted" style="font-size:13px;">
+        请在右上角输入具备管理员权限的 API Token（若已在主面板登录，页面会自动复用本地保存的 Token）。
+      </div>
+    </section>
+
+    <div id="dashboardRoot" style="display:none;gap:16px;">
+      <section>
+        <div class="admin-toolbar">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:15px;">集群算力利用效率总览</strong>
+              <span id="analyticsWindowLabel" class="muted"></span>
+            </div>
+            <div class="muted" style="margin-top:2px;">基于节点每分钟实机遥测（显存占用 + GPU 算力 + 租期归属），独立通过 <code>/api/admin/analytics/utilization</code> 拉取</div>
+          </div>
+          <div class="btn-row">
+            <div class="seg-group" id="analyticsRangeBtns">
+              <button type="button" class="seg-btn active" data-range="day" onclick="setAnalyticsRange('day')">近 24 小时 (天)</button>
+              <button type="button" class="seg-btn" data-range="week" onclick="setAnalyticsRange('week')">近 7 天 (周)</button>
+              <button type="button" class="seg-btn" data-range="month" onclick="setAnalyticsRange('month')">近 30 天 (月)</button>
+            </div>
+            <select id="analyticsNode" onchange="loadAnalytics()" style="min-width:130px;">
+              <option value="">全部节点</option>
+            </select>
+            <select id="analyticsUser" onchange="loadAnalytics()" style="min-width:120px;">
+              <option value="">全部用户</option>
+            </select>
+            <button type="button" class="secondary sm" onclick="loadAnalytics()">刷新看板</button>
+          </div>
+        </div>
+      </section>
+
+      <div id="analyticsKpiGrid" class="kpi-grid"></div>
+
+      <div id="analyticsInsightsBox" class="insights-box" style="display:none;">
+        <div class="insights-title">💡 优化诊断建议</div>
+        <ul id="analyticsInsightsList" class="insights-list"></ul>
+      </div>
+
+      <section>
+        <div class="panel-head">
+          <span class="panel-title">多指标趋势（按时间桶聚合）</span>
+          <div class="chart-legend">
+            <span class="legend-item"><span class="legend-dot" style="background:#38bdf8"></span>租约分配率</span>
+            <span class="legend-item"><span class="legend-dot" style="background:#06b6d4"></span>有显存占用率</span>
+            <span class="legend-item"><span class="legend-dot" style="background:#22c55e"></span>有效计算率 (显存+GPU≥5%)</span>
+            <span class="legend-item"><span class="legend-dot" style="background:#a855f7"></span>平均 GPU 算力</span>
+          </div>
+        </div>
+        <div class="svg-chart-wrap" id="analyticsTrendWrap">
+          <div class="muted" style="padding:28px 0;text-align:center;">正在加载利用效率趋势…</div>
+        </div>
+      </section>
+
+      <section>
+        <div class="panel-head">
+          <span class="panel-title">24 小时昼夜峰谷热力条（00:00–23:00 UTC · 按有效计算率着色）</span>
+          <div class="chart-legend">
+            <span class="legend-item"><span class="legend-dot" style="background:#1e293b"></span>无采样/极低</span>
+            <span class="legend-item"><span class="legend-dot" style="background:rgba(56,189,248,0.45)"></span>低 (&lt;25%)</span>
+            <span class="legend-item"><span class="legend-dot" style="background:rgba(34,197,94,0.5)"></span>中 (25%–60%)</span>
+            <span class="legend-item"><span class="legend-dot" style="background:rgba(34,197,94,0.9)"></span>高 (≥60%)</span>
+          </div>
+        </div>
+        <div id="analyticsHeatmap" class="heatmap-grid"></div>
+      </section>
+
+      <div class="grid-2">
+        <section>
+          <div class="panel-head">
+            <span class="panel-title">单卡利用效率拆解</span>
+            <div class="chart-legend">
+              <span class="legend-item"><span class="legend-dot" style="background:var(--green)"></span>有效计算</span>
+              <span class="legend-item"><span class="legend-dot" style="background:var(--amber)"></span>已租显存空占</span>
+              <span class="legend-item"><span class="legend-dot" style="background:#818cf8"></span>Spot/无租约常驻</span>
+              <span class="legend-item"><span class="legend-dot" style="background:#334155"></span>空闲</span>
+            </div>
+          </div>
+          <div id="analyticsByGpu" class="rank-list">
+            <div class="muted">暂无单卡采样数据</div>
+          </div>
+        </section>
+        <section>
+          <div class="panel-head">
+            <span class="panel-title">用户利用效率排行</span>
+            <span id="analyticsUserCount" class="muted"></span>
+          </div>
+          <div id="analyticsByUser" class="rank-list">
+            <div class="muted">暂无用户租期采样数据</div>
+          </div>
+        </section>
+      </div>
+
+      <section>
+        <div class="panel-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="panel-title">每段租期 GPU 利用率明细</span>
+            <span id="analyticsLeaseCount" class="muted">0 条</span>
+            <span class="muted">· 点击任意租期可展开按时间折线</span>
+          </div>
+          <div class="btn-row">
+            <select id="analyticsLeaseSort" onchange="renderLeaseTable()" style="padding:5px 9px;font-size:12px;">
+              <option value="active_first" selected>排序：活跃优先（最新创建）</option>
+              <option value="active_compute_asc">排序：有效计算率 低 → 高</option>
+              <option value="vram_idle_desc">排序：显存空占率 高 → 低</option>
+              <option value="sampled_desc">排序：采样时长 高 → 低</option>
+              <option value="created_desc">排序：创建时间 新 → 旧</option>
+            </select>
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);cursor:pointer;">
+              <input id="analyticsLowEffOnly" type="checkbox" style="width:auto;margin:0;" onchange="renderLeaseTable()" />
+              <span>仅看低效租期（显存空占 / 低效空转）</span>
+            </label>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>租期 / 创建时间</th>
+                <th>用户 / 任务</th>
+                <th>节点 / 卡号</th>
+                <th>采样时长</th>
+                <th title="显存已用 ≥ 512 MiB 的分钟时间占比">显存有占时长</th>
+                <th title="显存 ≥ 512 MiB 且 GPU 算力 ≥ 5% 的分钟时间占比">有效计算时长</th>
+                <th title="显存 ≥ 512 MiB 但 GPU 算力 < 5% 的分钟时间占比">显存空占时长</th>
+                <th>均 / 峰算力</th>
+                <th title="全周期平均显存容量占比，以及峰值已用 / 总显存">均 / 峰显存容量</th>
+                <th>效率评级</th>
+              </tr>
+            </thead>
+            <tbody id="analyticsLeaseTable">
+              <tr><td colspan="10" class="muted">暂无租期利用明细</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    const tokenEl = document.getElementById('tokenInput');
+    tokenEl.value = localStorage.getItem('gpu_lease_token') || '';
+    let currentUser = null;
+    let currentRange = 'day';
+    let latestData = null;
+    const knownNodes = new Set();
+    const knownUsers = new Set();
+    const expandedLeaseIds = new Set();
+    const leaseSeriesCache = new Map();
+    const leaseSeriesLoading = new Set();
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    function headers() {
+      return { 'Authorization': 'Bearer ' + tokenEl.value.trim() };
+    }
+
+    function fmtPct(v) {
+      return `${Number(v || 0).toFixed(1)}%`;
+    }
+
+    function formatMib(mib) {
+      if (mib >= 1024) return `${(mib / 1024).toFixed(1)} GB`;
+      return `${mib} MiB`;
+    }
+
+    function shortModelName(model) {
+      return String(model || '')
+        .replace(/^NVIDIA\s+/i, '')
+        .replace(/^GeForce\s+/i, '')
+        .replace(/\s+Workstation Edition$/i, '')
+        .trim();
+    }
+
+    function modeBadge(mode) {
+      if (mode === 'SHARED') return '<span class="badge b-shared">共享</span>';
+      return '<span class="badge b-rel">独占</span>';
+    }
+
+    function statusBadge(st, prio) {
+      if (st === 'RELEASED') return '<span class="badge b-rel">已释放</span>';
+      if (st === 'ACTIVE' && prio === 'SPOT') return '<span class="badge b-spot">SPOT 活跃</span>';
+      if (st === 'ACTIVE') return '<span class="badge b-active">使用中</span>';
+      if (st === 'EXPIRING_SOON') return '<span class="badge b-warn">即将到期</span>';
+      if (st === 'GRACE_PERIOD') return '<span class="badge b-danger">宽限期</span>';
+      if (st === 'PREEMPTED') return '<span class="badge b-danger">已抢占</span>';
+      return `<span class="badge b-rel">${esc(st)}</span>`;
+    }
+
+    function efficiencyGradeBadge(grade) {
+      if (grade === 'HIGH') return '<span class="badge b-free">高效</span>';
+      if (grade === 'MEDIUM') return '<span class="badge b-active">一般</span>';
+      if (grade === 'VRAM_IDLE') return '<span class="badge b-warn">显存空占</span>';
+      if (grade === 'LOW_IDLE') return '<span class="badge b-danger">低效空转</span>';
+      return '<span class="badge b-rel">暂无采样</span>';
+    }
+
+    function showGate(title, msg) {
+      document.getElementById('dashboardRoot').style.display = 'none';
+      const gate = document.getElementById('gateCard');
+      gate.style.display = '';
+      document.getElementById('gateTitle').textContent = title;
+      document.getElementById('gateMsg').textContent = msg;
+    }
+
+    function showDashboard() {
+      document.getElementById('gateCard').style.display = 'none';
+      const root = document.getElementById('dashboardRoot');
+      root.style.display = 'grid';
+    }
+
+    async function saveToken() {
+      localStorage.setItem('gpu_lease_token', tokenEl.value.trim());
+      await initAuthAndLoad();
+    }
+
+    function setAnalyticsRange(range) {
+      currentRange = range;
+      document.querySelectorAll('#analyticsRangeBtns .seg-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.range === range);
+      });
+      loadAnalytics();
+    }
+
+    async function initAuthAndLoad() {
+      const whoEl = document.getElementById('whoami');
+      const tok = tokenEl.value.trim();
+      if (!tok) {
+        currentUser = null;
+        whoEl.textContent = '未登录';
+        whoEl.className = 'user-pill';
+        showGate('需要 Admin 权限访问', '请在右上角输入 Admin API Token 并点击「连接」。');
+        return;
+      }
+      try {
+        const meRes = await fetch('/api/me', { headers: headers() });
+        if (!meRes.ok) {
+          currentUser = null;
+          whoEl.textContent = 'Token 无效 (401)';
+          whoEl.className = 'user-pill err';
+          showGate('身份验证失败 (401)', '当前 Token 无效或已过期，请输入有效的 Admin API Token。');
+          return;
+        }
+        currentUser = await meRes.json();
+        whoEl.textContent = `${currentUser.platform_user}${currentUser.is_admin ? ' · admin' : ''}`;
+        whoEl.className = currentUser.is_admin ? 'user-pill' : 'user-pill err';
+        if (!currentUser.is_admin) {
+          showGate(
+            '无权访问此看板 (403)',
+            `当前账号「${currentUser.platform_user}」为普通用户，GPU 利用效率看板仅对管理员（Admin）开放。`
+          );
+          return;
+        }
+        showDashboard();
+        await loadAnalytics();
+      } catch (_) {
+        whoEl.textContent = '连接失败';
+        whoEl.className = 'user-pill err';
+        showGate('无法连接控制面', '请检查服务是否在线后重试。');
+      }
+    }
+
+    async function loadAnalytics() {
+      if (!currentUser || !currentUser.is_admin) return;
+      const node = document.getElementById('analyticsNode').value;
+      const user = document.getElementById('analyticsUser').value;
+      const params = new URLSearchParams({ range: currentRange });
+      if (node) params.set('node', node);
+      if (user) params.set('user', user);
+      try {
+        const res = await fetch(`/api/admin/analytics/utilization?${params.toString()}`, {
+          headers: headers()
+        });
+        if (res.status === 403) {
+          showGate('无权访问此看板 (403)', '后端校验需要 Admin 权限。');
+          return;
+        }
+        if (!res.ok) return;
+        latestData = await res.json();
+        leaseSeriesCache.clear();
+        updateFilterDropdowns(latestData);
+        renderDashboard(latestData);
+        for (const lid of Array.from(expandedLeaseIds)) {
+          fetchLeaseTimeseries(lid, true);
+        }
+      } catch (_) {}
+    }
+
+    function updateFilterDropdowns(data) {
+      for (const g of (data.by_gpu || [])) {
+        if (g.node) knownNodes.add(g.node);
+      }
+      for (const l of (data.lease_breakdown || [])) {
+        if (l.node) knownNodes.add(l.node);
+        if (l.platform_user) knownUsers.add(l.platform_user);
+      }
+      for (const u of (data.by_user || [])) {
+        if (u.platform_user) knownUsers.add(u.platform_user);
+      }
+
+      const nodeSel = document.getElementById('analyticsNode');
+      const prevNode = nodeSel.value;
+      const sortedNodes = Array.from(knownNodes).sort();
+      nodeSel.innerHTML = '<option value="">全部节点</option>' + sortedNodes.map(n =>
+        `<option value="${esc(n)}">${esc(n)}</option>`
+      ).join('');
+      if (prevNode && sortedNodes.includes(prevNode)) nodeSel.value = prevNode;
+
+      const userSel = document.getElementById('analyticsUser');
+      const prevUser = userSel.value;
+      const sortedUsers = Array.from(knownUsers).sort();
+      userSel.innerHTML = '<option value="">全部用户</option>' + sortedUsers.map(u =>
+        `<option value="${esc(u)}">${esc(u)}</option>`
+      ).join('');
+      if (prevUser && sortedUsers.includes(prevUser)) userSel.value = prevUser;
+    }
+
+    function renderDashboard(data) {
+      const s = data.summary || {};
+      const winEl = document.getElementById('analyticsWindowLabel');
+      if (winEl && data.window_start && data.window_end) {
+        winEl.textContent = `${new Date(data.window_start).toLocaleString()} ~ ${new Date(data.window_end).toLocaleString()} · 累计 ${(s.sampled_gpu_hours || 0).toFixed(2)} 卡·时`;
+      }
+
+      const kpis = [
+        { title: '租约分配率', val: s.leased_rate_pct || 0, color: '#38bdf8', sub: `采样 ${s.total_samples || 0} 次 · 租期 ${s.lease_count || 0} 段` },
+        { title: '显存有占时长', val: s.vram_occupied_rate_pct || 0, color: '#06b6d4', sub: '显存 ≥ 512 MiB 的时间占比' },
+        { title: '有效计算时长', val: s.active_compute_rate_pct || 0, color: '#22c55e', sub: '显存 ≥ 512 MiB 且 GPU ≥ 5%' },
+        { title: '已租显存空占', val: s.leased_vram_held_idle_rate_pct || 0, color: '#f59e0b', sub: `Spot/无租约常驻 ${(s.spot_or_unleased_vram_idle_rate_pct || 0).toFixed(1)}% · 总空占 ${(s.vram_held_idle_rate_pct || 0).toFixed(1)}%` },
+        { title: '平均 GPU 算力', val: s.avg_gpu_util_pct || 0, color: '#a855f7', sub: `已租未有效计算 ${(s.leased_waste_rate_pct || 0).toFixed(1)}%` },
+        { title: '平均显存容量', val: s.avg_vram_util_pct || 0, color: '#60a5fa', sub: `完全空转 ${(s.empty_idle_rate_pct || 0).toFixed(1)}% · 低效租期 ${s.low_efficiency_lease_count || 0}` }
+      ];
+      document.getElementById('analyticsKpiGrid').innerHTML = kpis.map(k => {
+        const w = Math.max(0, Math.min(100, Number(k.val || 0)));
+        return `<div class="kpi-card">
+          <div class="kpi-title">${esc(k.title)}</div>
+          <div class="kpi-val" style="color:${k.color}">${fmtPct(k.val)}</div>
+          <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${w}%;background:${k.color}"></div></div>
+          <div class="kpi-sub">${esc(k.sub)}</div>
+        </div>`;
+      }).join('');
+
+      const insights = s.insights || [];
+      const insBox = document.getElementById('analyticsInsightsBox');
+      if (insights.length) {
+        insBox.style.display = '';
+        document.getElementById('analyticsInsightsList').innerHTML = insights.map(t => `<li>${esc(t)}</li>`).join('');
+      } else {
+        insBox.style.display = 'none';
+      }
+
+      renderTrendSvg(data.trend || [], s.total_samples || 0);
+      renderHeatmap(data.hourly_heatmap || []);
+      renderByGpu(data.by_gpu || []);
+      renderByUser(data.by_user || []);
+      renderLeaseTable();
+    }
+
+    function renderTrendSvg(trend, totalSamples) {
+      const wrap = document.getElementById('analyticsTrendWrap');
+      if (!trend.length || totalSamples === 0) {
+        wrap.innerHTML = `<div class="muted" style="padding:36px 12px;text-align:center;border:1px dashed var(--border);border-radius:8px;">
+          刚开启采样，等待节点心跳累计数据（节点每分钟自动采样 1 次，累计后自动绘制多指标趋势曲线）
+        </div>`;
+        return;
+      }
+      const W = 920, H = 240, padL = 44, padR = 16, padT = 14, padB = 30;
+      const plotW = W - padL - padR, plotH = H - padT - padB;
+      const n = trend.length;
+      const xOf = i => n === 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW;
+      const yOf = pct => padT + plotH - (Math.max(0, Math.min(100, Number(pct || 0))) / 100) * plotH;
+
+      const series = [
+        { key: 'leased_rate_pct', color: '#38bdf8', width: 2 },
+        { key: 'vram_occupied_rate_pct', color: '#06b6d4', width: 2 },
+        { key: 'active_compute_rate_pct', color: '#22c55e', width: 2.5, area: true },
+        { key: 'avg_gpu_util_pct', color: '#a855f7', width: 1.8, dash: '5 3' }
+      ];
+
+      let gridSvg = '';
+      for (const tick of [0, 25, 50, 75, 100]) {
+        const y = yOf(tick);
+        gridSvg += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="rgba(148,163,184,0.14)" stroke-width="1" />`;
+        gridSvg += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" fill="#94a3b8" font-size="11">${tick}%</text>`;
+      }
+
+      const labelStep = n <= 8 ? 1 : (n <= 16 ? 2 : Math.ceil(n / 8));
+      let xLabels = '';
+      for (let i = 0; i < n; i++) {
+        if (i === 0 || i === n - 1 || i % labelStep === 0) {
+          xLabels += `<text x="${xOf(i)}" y="${H - 8}" text-anchor="middle" fill="#94a3b8" font-size="11">${esc(trend[i].label)}</text>`;
+        }
+      }
+
+      let pathsSvg = '';
+      for (const s of series) {
+        const pts = trend.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p[s.key]).toFixed(1)}`);
+        if (s.area && pts.length > 1) {
+          const areaPts = `${xOf(0).toFixed(1)},${(padT + plotH).toFixed(1)} ${pts.join(' ')} ${xOf(n - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`;
+          pathsSvg += `<polygon points="${areaPts}" fill="rgba(34,197,94,0.12)" />`;
+        }
+        const dashAttr = s.dash ? ` stroke-dasharray="${s.dash}"` : '';
+        pathsSvg += `<polyline fill="none" stroke="${s.color}" stroke-width="${s.width}" stroke-linejoin="round" stroke-linecap="round"${dashAttr} points="${pts.join(' ')}" />`;
+        for (let i = 0; i < n; i++) {
+          if (trend[i].samples > 0) {
+            pathsSvg += `<circle cx="${xOf(i).toFixed(1)}" cy="${yOf(trend[i][s.key]).toFixed(1)}" r="2.6" fill="${s.color}" />`;
+          }
+        }
+      }
+
+      const colW = n > 1 ? plotW / (n - 1) : plotW;
+      let hitRects = '';
+      for (let i = 0; i < n; i++) {
+        const cx = xOf(i);
+        const rx = Math.max(padL, cx - colW / 2);
+        const rw = Math.min(W - padR - rx, colW);
+        hitRects += `<rect x="${rx.toFixed(1)}" y="${padT}" width="${Math.max(4, rw).toFixed(1)}" height="${plotH}" fill="transparent" data-idx="${i}" class="trend-hit" />`;
+      }
+
+      wrap.innerHTML = `
+        <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;overflow:visible;">
+          ${gridSvg}
+          ${xLabels}
+          ${pathsSvg}
+          <line id="trendCrosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="rgba(226,232,240,0.45)" stroke-dasharray="3 3" style="display:none;" />
+          ${hitRects}
+        </svg>
+        <div id="trendTooltip" class="svg-tooltip"></div>
+      `;
+
+      const tooltip = document.getElementById('trendTooltip');
+      const crosshair = document.getElementById('trendCrosshair');
+      wrap.querySelectorAll('.trend-hit').forEach(rect => {
+        rect.addEventListener('mouseenter', () => {
+          const idx = Number(rect.getAttribute('data-idx'));
+          const p = trend[idx];
+          if (!p) return;
+          const cx = xOf(idx);
+          crosshair.setAttribute('x1', cx.toFixed(1));
+          crosshair.setAttribute('x2', cx.toFixed(1));
+          crosshair.style.display = '';
+          tooltip.innerHTML = `
+            <div style="font-weight:600;margin-bottom:4px;color:var(--accent);">${esc(p.label)} <span class="muted">(${p.samples} 采样)</span></div>
+            <div><span style="color:#38bdf8">●</span> 租约分配率：<strong>${fmtPct(p.leased_rate_pct)}</strong></div>
+            <div><span style="color:#06b6d4">●</span> 有显存占用率：<strong>${fmtPct(p.vram_occupied_rate_pct)}</strong></div>
+            <div><span style="color:#22c55e">●</span> 有效计算率：<strong>${fmtPct(p.active_compute_rate_pct)}</strong></div>
+            <div><span style="color:#f59e0b">●</span> 显存空占率：<strong>${fmtPct(p.vram_held_idle_rate_pct)}</strong></div>
+            <div><span style="color:#a855f7">●</span> 平均 GPU 算力：<strong>${fmtPct(p.avg_gpu_util_pct)}</strong></div>
+            <div><span style="color:#60a5fa">●</span> 平均显存占比：<strong>${fmtPct(p.avg_vram_util_pct)}</strong></div>
+          `;
+          tooltip.style.display = 'block';
+          const pctX = (cx / W) * 100;
+          if (pctX > 62) {
+            tooltip.style.left = 'auto';
+            tooltip.style.right = `${Math.max(2, 100 - pctX + 2)}%`;
+          } else {
+            tooltip.style.right = 'auto';
+            tooltip.style.left = `${Math.min(72, pctX + 2)}%`;
+          }
+          tooltip.style.top = '10px';
+        });
+      });
+      wrap.addEventListener('mouseleave', () => {
+        if (tooltip) tooltip.style.display = 'none';
+        if (crosshair) crosshair.style.display = 'none';
+      });
+    }
+
+    function heatCellBg(rate, samples) {
+      if (!samples) return 'rgba(30, 41, 59, 0.55)';
+      if (rate >= 60) return 'rgba(34, 197, 94, 0.72)';
+      if (rate >= 25) return 'rgba(34, 197, 94, 0.36)';
+      if (rate > 0) return 'rgba(56, 189, 248, 0.28)';
+      return 'rgba(245, 158, 11, 0.16)';
+    }
+
+    function renderHeatmap(heatmap) {
+      document.getElementById('analyticsHeatmap').innerHTML = (heatmap || []).map(h => {
+        const hh = String(h.hour).padStart(2, '0');
+        const bg = heatCellBg(h.active_compute_rate_pct, h.samples);
+        const title = `${hh}:00 UTC · 采样 ${h.samples} | 租约分配 ${fmtPct(h.leased_rate_pct)} | 显存占用 ${fmtPct(h.vram_occupied_rate_pct)} | 有效计算 ${fmtPct(h.active_compute_rate_pct)} | 均算力 ${fmtPct(h.avg_gpu_util_pct)}`;
+        return `<div class="heat-cell" style="background:${bg}" title="${esc(title)}">
+          <span class="heat-hr">${hh}h</span>
+          <span class="heat-val">${h.samples ? Math.round(h.active_compute_rate_pct) + '%' : '—'}</span>
+        </div>`;
+      }).join('');
+    }
+
+    function renderByGpu(rows) {
+      const el = document.getElementById('analyticsByGpu');
+      if (!rows.length) {
+        el.innerHTML = '<div class="muted">暂无单卡采样数据</div>';
+        return;
+      }
+      el.innerHTML = rows.map(g => {
+        const activeW = Math.max(0, Math.min(100, g.active_compute_rate_pct || 0));
+        const leasedIdleW = Math.max(0, Math.min(100 - activeW, g.leased_vram_held_idle_rate_pct || 0));
+        const spotIdleW = Math.max(0, Math.min(100 - activeW - leasedIdleW, g.spot_or_unleased_vram_idle_rate_pct || 0));
+        const modelTxt = g.model ? ` · ${shortModelName(g.model)}` : '';
+        return `<div class="rank-item">
+          <div class="rank-head">
+            <span><strong>${esc(g.node)}</strong> <code>${esc(g.kind)}#${esc(g.resource_id)}</code><span class="muted">${esc(modelTxt)}</span></span>
+            <span class="muted">${(g.sampled_gpu_hours || 0).toFixed(2)} 卡·时 (${g.samples} 采样)</span>
+          </div>
+          <div class="stack-bar" title="有效计算 ${fmtPct(g.active_compute_rate_pct)} / 已租显存空占 ${fmtPct(g.leased_vram_held_idle_rate_pct)} / Spot或无租约常驻 ${fmtPct(g.spot_or_unleased_vram_idle_rate_pct)}">
+            <div class="stack-seg-active" style="width:${activeW}%"></div>
+            <div class="stack-seg-vram-idle" style="width:${leasedIdleW}%"></div>
+            <div class="stack-seg-spot-idle" style="width:${spotIdleW}%"></div>
+          </div>
+          <div class="rank-meta">
+            <span style="color:#4ade80">有效计算 ${fmtPct(g.active_compute_rate_pct)}</span>
+            <span style="color:#fbbf24">已租空占 ${fmtPct(g.leased_vram_held_idle_rate_pct)}</span>
+            <span style="color:#a5b4fc">Spot/常驻 ${fmtPct(g.spot_or_unleased_vram_idle_rate_pct)}</span>
+            <span>租约分配 ${fmtPct(g.leased_rate_pct)}</span>
+            <span>均算力 ${fmtPct(g.avg_gpu_util_pct)}</span>
+            <span>均显存 ${fmtPct(g.avg_vram_util_pct)}</span>
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    function renderByUser(rows) {
+      const el = document.getElementById('analyticsByUser');
+      document.getElementById('analyticsUserCount').textContent = `${rows.length} 位用户`;
+      if (!rows.length) {
+        el.innerHTML = '<div class="muted">暂无用户租期采样数据</div>';
+        return;
+      }
+      el.innerHTML = rows.map(u => {
+        const activeW = Math.max(0, Math.min(100, u.active_compute_rate_pct || 0));
+        const idleVramW = Math.max(0, Math.min(100 - activeW, u.vram_held_idle_rate_pct || 0));
+        const emptyW = Math.max(0, Math.min(100 - activeW - idleVramW, u.empty_idle_rate_pct || 0));
+        return `<div class="rank-item">
+          <div class="rank-head">
+            <span><strong>${esc(u.platform_user)}</strong> <span class="muted">· ${u.lease_count} 段租期</span></span>
+            <span class="muted">${(u.sampled_gpu_hours || 0).toFixed(2)} 卡·时</span>
+          </div>
+          <div class="stack-bar" title="有效计算 ${fmtPct(u.active_compute_rate_pct)} / 显存空占 ${fmtPct(u.vram_held_idle_rate_pct)} / 完全空转 ${fmtPct(u.empty_idle_rate_pct)}">
+            <div class="stack-seg-active" style="width:${activeW}%"></div>
+            <div class="stack-seg-vram-idle" style="width:${idleVramW}%"></div>
+            <div class="stack-seg-empty" style="width:${emptyW}%"></div>
+          </div>
+          <div class="rank-meta">
+            <span style="color:#4ade80">有效计算 ${fmtPct(u.active_compute_rate_pct)}</span>
+            <span style="color:#fbbf24">显存空占 ${fmtPct(u.vram_held_idle_rate_pct)}</span>
+            <span>完全空转 ${fmtPct(u.empty_idle_rate_pct)}</span>
+            <span>均算力 ${fmtPct(u.avg_gpu_util_pct)}</span>
+            <span>均显存 ${fmtPct(u.avg_vram_util_pct)}</span>
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    function fmtBucketGranularity(secs) {
+      if (secs >= 3600) return `每 ${Math.round(secs / 3600)} 小时`;
+      if (secs >= 60) return `每 ${Math.round(secs / 60)} 分钟`;
+      return `每 ${secs} 秒`;
+    }
+
+    function fmtShortTime(iso, showDate) {
+      const d = new Date(iso);
+      const pad = n => String(n).padStart(2, '0');
+      const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      if (!showDate) return hm;
+      return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+    }
+
+    function toggleLeaseDetail(leaseId) {
+      if (expandedLeaseIds.has(leaseId)) {
+        expandedLeaseIds.delete(leaseId);
+        renderLeaseTable();
+        return;
+      }
+      expandedLeaseIds.add(leaseId);
+      renderLeaseTable();
+      if (!leaseSeriesCache.has(leaseId)) {
+        fetchLeaseTimeseries(leaseId, false);
+      }
+    }
+
+    async function fetchLeaseTimeseries(leaseId, force) {
+      if (!currentUser || !currentUser.is_admin) return;
+      if (!force && leaseSeriesLoading.has(leaseId)) return;
+      leaseSeriesLoading.add(leaseId);
+      if (expandedLeaseIds.has(leaseId)) renderLeaseDetailSlot(leaseId);
+      try {
+        const res = await fetch(`/api/admin/analytics/leases/${encodeURIComponent(leaseId)}/timeseries`, {
+          headers: headers()
+        });
+        if (!res.ok) {
+          leaseSeriesCache.set(leaseId, { error: `加载失败 (HTTP ${res.status})` });
+        } else {
+          leaseSeriesCache.set(leaseId, await res.json());
+        }
+      } catch (_) {
+        leaseSeriesCache.set(leaseId, { error: '网络请求失败，请稍后重试' });
+      } finally {
+        leaseSeriesLoading.delete(leaseId);
+        if (expandedLeaseIds.has(leaseId)) renderLeaseDetailSlot(leaseId);
+      }
+    }
+
+    function renderLeaseDetailSlot(leaseId) {
+      const slot = document.getElementById(`lease-detail-slot-${leaseId}`);
+      if (!slot) return;
+      const loading = leaseSeriesLoading.has(leaseId);
+      const data = leaseSeriesCache.get(leaseId);
+      if (loading && !data) {
+        slot.innerHTML = `<div class="lease-detail-card"><div class="muted" style="padding:18px 0;text-align:center;">正在加载租期 <code>${esc(leaseId)}</code> 的按时间折线数据…</div></div>`;
+        return;
+      }
+      if (!data) {
+        slot.innerHTML = `<div class="lease-detail-card"><div class="muted" style="padding:18px 0;text-align:center;">等待加载…</div></div>`;
+        return;
+      }
+      if (data.error) {
+        slot.innerHTML = `<div class="lease-detail-card">
+          <div class="lease-detail-head">
+            <span style="color:#fca5a5;font-size:12.5px;">${esc(data.error)}</span>
+            <button type="button" class="secondary sm" onclick="event.stopPropagation();fetchLeaseTimeseries('${esc(leaseId)}', true)">重试</button>
+          </div>
+        </div>`;
+        return;
+      }
+
+      const pts = data.points || [];
+      const gran = fmtBucketGranularity(data.bucket_secs || 60);
+      const spanTxt = (data.first_sample_at && data.last_sample_at)
+        ? `${new Date(data.first_sample_at).toLocaleString()} ~ ${new Date(data.last_sample_at).toLocaleString()}`
+        : '暂无采样时间范围';
+      const showPeakSeries = (data.bucket_secs || 60) > 60;
+
+      slot.innerHTML = `<div class="lease-detail-card" onclick="event.stopPropagation()">
+        <div class="lease-detail-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:13px;">租期时间折线</strong>
+            <code>${esc(leaseId)}</code>
+            <span class="badge b-active">${esc(gran)}</span>
+            <span class="muted">共 ${data.total_samples || 0} 次采样 · ${pts.length} 个时间点</span>
+          </div>
+          <div class="btn-row">
+            <div class="chart-legend">
+              <span class="legend-item"><span class="legend-dot" style="background:#22c55e"></span>GPU 算力</span>
+              <span class="legend-item"><span class="legend-dot" style="background:#06b6d4"></span>显存占比</span>
+              ${showPeakSeries ? '<span class="legend-item"><span class="legend-dot" style="background:#a855f7"></span>峰值算力</span>' : ''}
+              <span class="legend-item"><span class="legend-dot" style="background:rgba(245,158,11,0.55)"></span>显存空占时段 (≥25%)</span>
+            </div>
+            <button type="button" class="secondary sm" onclick="fetchLeaseTimeseries('${esc(leaseId)}', true)">刷新曲线</button>
+            <button type="button" class="secondary sm" onclick="toggleLeaseDetail('${esc(leaseId)}')">收起</button>
+          </div>
+        </div>
+        <div class="lease-detail-meta">
+          <span>采样区间：${esc(spanTxt)}</span>
+          <span>节点：${esc(data.lease.node)} / ${esc(data.lease.kind)}:[${esc((data.lease.resource_ids || []).join(','))}]</span>
+          <span>均/峰算力：${fmtPct(data.lease.avg_gpu_util_pct)} / ${data.lease.max_gpu_util_pct}%</span>
+          <span>均显存：${fmtPct(data.lease.avg_vram_util_pct)}</span>
+        </div>
+        <div class="svg-chart-wrap" id="lease-chart-wrap-${esc(leaseId)}"></div>
+      </div>`;
+
+      renderLeaseTimeseriesSvg(leaseId, pts, showPeakSeries);
+    }
+
+    function renderLeaseTimeseriesSvg(leaseId, pts, showPeakSeries) {
+      const wrap = document.getElementById(`lease-chart-wrap-${leaseId}`);
+      if (!wrap) return;
+      if (!pts.length) {
+        wrap.innerHTML = `<div class="muted" style="padding:26px 12px;text-align:center;border:1px dashed var(--border);border-radius:8px;">
+          该段租期暂无分钟桶遥测采样（可能早于看板启用前结束，或刚创建不足 1 分钟尚未落盘采样）
+        </div>`;
+        return;
+      }
+
+      const W = 900, H = 205, padL = 42, padR = 16, padT = 12, padB = 28;
+      const plotW = W - padL - padR, plotH = H - padT - padB;
+      const n = pts.length;
+      const xOf = i => n === 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW;
+      const yOf = pct => padT + plotH - (Math.max(0, Math.min(100, Number(pct || 0))) / 100) * plotH;
+
+      const firstDate = new Date(pts[0].bucket_start).toDateString();
+      const lastDate = new Date(pts[n - 1].bucket_start).toDateString();
+      const showDate = firstDate !== lastDate;
+
+      let gridSvg = '';
+      for (const tick of [0, 25, 50, 75, 100]) {
+        const y = yOf(tick);
+        gridSvg += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="rgba(148,163,184,0.14)" stroke-width="1" />`;
+        gridSvg += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" fill="#94a3b8" font-size="10.5">${tick}%</text>`;
+      }
+
+      const labelStep = n <= 8 ? 1 : Math.ceil(n / 7);
+      let xLabels = '';
+      for (let i = 0; i < n; i++) {
+        if (i === 0 || i === n - 1 || i % labelStep === 0) {
+          xLabels += `<text x="${xOf(i)}" y="${H - 7}" text-anchor="middle" fill="#94a3b8" font-size="10.5">${esc(fmtShortTime(pts[i].bucket_start, showDate))}</text>`;
+        }
+      }
+
+      // Highlight vram-held-idle bands by true bucket vram_held_idle_rate_pct (>= 25%)
+      const colW = n > 1 ? plotW / (n - 1) : 28;
+      let idleBandsSvg = '';
+      for (let i = 0; i < n; i++) {
+        const p = pts[i];
+        const vramIdlePct = p.vram_held_idle_rate_pct != null
+          ? Number(p.vram_held_idle_rate_pct)
+          : Math.max(0, Number(p.vram_occupied_rate_pct || 0) - Number(p.active_compute_rate_pct || 0));
+        if (vramIdlePct >= 25) {
+          const cx = xOf(i);
+          const rx = Math.max(padL, cx - colW / 2);
+          const rw = Math.min(W - padR - rx, Math.max(4, colW));
+          idleBandsSvg += `<rect x="${rx.toFixed(1)}" y="${padT}" width="${rw.toFixed(1)}" height="${plotH}" fill="rgba(245,158,11,0.14)" />`;
+        }
+      }
+
+      const series = [
+        { key: 'avg_vram_util_pct', color: '#06b6d4', width: 2 },
+        { key: 'avg_gpu_util_pct', color: '#22c55e', width: 2.4, area: true },
+      ];
+      if (showPeakSeries) {
+        series.push({ key: 'max_gpu_util_pct', color: '#a855f7', width: 1.6, dash: '4 3' });
+      }
+
+      let pathsSvg = '';
+      const showDots = n <= 60;
+      for (const s of series) {
+        const coords = pts.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p[s.key]).toFixed(1)}`);
+        if (s.area && coords.length > 1) {
+          const areaPts = `${xOf(0).toFixed(1)},${(padT + plotH).toFixed(1)} ${coords.join(' ')} ${xOf(n - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`;
+          pathsSvg += `<polygon points="${areaPts}" fill="rgba(34,197,94,0.13)" />`;
+        }
+        const dashAttr = s.dash ? ` stroke-dasharray="${s.dash}"` : '';
+        if (coords.length > 1) {
+          pathsSvg += `<polyline fill="none" stroke="${s.color}" stroke-width="${s.width}" stroke-linejoin="round" stroke-linecap="round"${dashAttr} points="${coords.join(' ')}" />`;
+        }
+        if (showDots) {
+          for (let i = 0; i < n; i++) {
+            pathsSvg += `<circle cx="${xOf(i).toFixed(1)}" cy="${yOf(pts[i][s.key]).toFixed(1)}" r="${n === 1 ? 4 : 2.3}" fill="${s.color}" />`;
+          }
+        }
+      }
+
+      let hitRects = '';
+      for (let i = 0; i < n; i++) {
+        const cx = xOf(i);
+        const rx = Math.max(padL, cx - colW / 2);
+        const rw = Math.min(W - padR - rx, Math.max(5, colW));
+        hitRects += `<rect x="${rx.toFixed(1)}" y="${padT}" width="${rw.toFixed(1)}" height="${plotH}" fill="transparent" data-idx="${i}" class="lease-hit" />`;
+      }
+
+      wrap.innerHTML = `
+        <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;overflow:visible;">
+          ${idleBandsSvg}
+          ${gridSvg}
+          ${xLabels}
+          ${pathsSvg}
+          <line class="lease-crosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="rgba(226,232,240,0.45)" stroke-dasharray="3 3" style="display:none;" />
+          ${hitRects}
+        </svg>
+        <div class="svg-tooltip lease-tooltip"></div>
+      `;
+
+      const tooltip = wrap.querySelector('.lease-tooltip');
+      const crosshair = wrap.querySelector('.lease-crosshair');
+      wrap.querySelectorAll('.lease-hit').forEach(rect => {
+        rect.addEventListener('mouseenter', () => {
+          const idx = Number(rect.getAttribute('data-idx'));
+          const p = pts[idx];
+          if (!p) return;
+          const cx = xOf(idx);
+          crosshair.setAttribute('x1', cx.toFixed(1));
+          crosshair.setAttribute('x2', cx.toFixed(1));
+          crosshair.style.display = '';
+          const vramTxt = p.mem_total_mib > 0
+            ? `${formatMib(p.avg_vram_used_mib)} / ${formatMib(p.mem_total_mib)}`
+            : formatMib(p.avg_vram_used_mib);
+          const vramIdlePct = p.vram_held_idle_rate_pct != null
+            ? Number(p.vram_held_idle_rate_pct)
+            : Math.max(0, Number(p.vram_occupied_rate_pct || 0) - Number(p.active_compute_rate_pct || 0));
+          const stateLabel = vramIdlePct >= 25
+            ? '<span style="color:#fbbf24">显存空占</span>'
+            : ((p.active_compute_rate_pct || 0) > 0
+                ? '<span style="color:#4ade80">有效计算</span>'
+                : '<span style="color:#94a3b8">空转/无显存</span>');
+          tooltip.innerHTML = `
+            <div style="font-weight:600;margin-bottom:4px;color:var(--accent);">${esc(new Date(p.bucket_start).toLocaleString())} <span class="muted">(${p.samples} 采样)</span></div>
+            <div>状态：${stateLabel}</div>
+            <div><span style="color:#22c55e">●</span> GPU 算力：<strong>${fmtPct(p.avg_gpu_util_pct)}</strong>（峰 ${p.max_gpu_util_pct}%）</div>
+            <div><span style="color:#06b6d4">●</span> 显存容量：<strong>${fmtPct(p.avg_vram_util_pct)}</strong>（${esc(vramTxt)}）</div>
+            <div>有效计算：<strong>${fmtPct(p.active_compute_rate_pct)}</strong> · 显存空占：<strong>${fmtPct(vramIdlePct)}</strong> · 进程：<strong>${Number(p.avg_process_count || 0).toFixed(1)}</strong></div>
+          `;
+          tooltip.style.display = 'block';
+          const pctX = (cx / W) * 100;
+          if (pctX > 62) {
+            tooltip.style.left = 'auto';
+            tooltip.style.right = `${Math.max(2, 100 - pctX + 2)}%`;
+          } else {
+            tooltip.style.right = 'auto';
+            tooltip.style.left = `${Math.min(72, pctX + 2)}%`;
+          }
+          tooltip.style.top = '8px';
+        });
+      });
+      wrap.addEventListener('mouseleave', () => {
+        if (tooltip) tooltip.style.display = 'none';
+        if (crosshair) crosshair.style.display = 'none';
+      });
+    }
+
+    function isActiveLeaseStatus(st) {
+      return st === 'ACTIVE' || st === 'EXPIRING_SOON' || st === 'GRACE_PERIOD';
+    }
+
+    function renderLeaseTable() {
+      const tbody = document.getElementById('analyticsLeaseTable');
+      const cntEl = document.getElementById('analyticsLeaseCount');
+      if (!latestData) return;
+      const lowOnly = Boolean(document.getElementById('analyticsLowEffOnly').checked);
+      const sortBy = (document.getElementById('analyticsLeaseSort') || {}).value || 'active_first';
+      const allRows = latestData.lease_breakdown || [];
+      const activeTotal = allRows.filter(r => isActiveLeaseStatus(r.status)).length;
+      const filtered = lowOnly
+        ? allRows.filter(r => r.efficiency_grade === 'VRAM_IDLE' || r.efficiency_grade === 'LOW_IDLE')
+        : allRows.slice();
+      const createdMs = r => new Date(r.created_at).getTime() || 0;
+      filtered.sort((a, b) => {
+        if (sortBy === 'active_first') {
+          const aAct = isActiveLeaseStatus(a.status) ? 0 : 1;
+          const bAct = isActiveLeaseStatus(b.status) ? 0 : 1;
+          if (aAct !== bAct) return aAct - bAct;
+          return createdMs(b) - createdMs(a);
+        }
+        if (sortBy === 'active_compute_asc') {
+          const aHas = (a.sample_count || 0) > 0 ? 0 : 1;
+          const bHas = (b.sample_count || 0) > 0 ? 0 : 1;
+          if (aHas !== bHas) return aHas - bHas;
+          const diff = (a.active_compute_rate_pct || 0) - (b.active_compute_rate_pct || 0);
+          return diff !== 0 ? diff : createdMs(b) - createdMs(a);
+        }
+        if (sortBy === 'vram_idle_desc') {
+          const diff = (b.vram_held_idle_rate_pct || 0) - (a.vram_held_idle_rate_pct || 0);
+          return diff !== 0 ? diff : createdMs(b) - createdMs(a);
+        }
+        if (sortBy === 'sampled_desc') {
+          const diff = (b.sampled_minutes || 0) - (a.sampled_minutes || 0);
+          return diff !== 0 ? diff : createdMs(b) - createdMs(a);
+        }
+        return createdMs(b) - createdMs(a);
+      });
+      const rows = filtered;
+      cntEl.textContent = lowOnly
+        ? `${rows.length} / ${allRows.length} 条低效租期（活跃 ${activeTotal}）`
+        : `${rows.length} 条（活跃 ${activeTotal}）`;
+      if (!rows.length) {
+        tbody.innerHTML = `<tr><td colspan="10" class="muted">${lowOnly ? '当前窗口内无低效租期' : '暂无租期利用明细'}</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = rows.map(l => {
+        const vramPeak = l.mem_total_mib > 0
+          ? `${formatMib(l.max_vram_used_mib)} / ${formatMib(l.mem_total_mib)}`
+          : (l.max_vram_used_mib > 0 ? formatMib(l.max_vram_used_mib) : '—');
+        const isExpanded = expandedLeaseIds.has(l.lease_id);
+        const cls = ['lease-row-clickable'];
+        if (isActiveLeaseStatus(l.status)) cls.push('lease-row-active');
+        if (isExpanded) cls.push('lease-row-expanded');
+        const detailRow = isExpanded
+          ? `<tr class="lease-detail-row"><td colspan="10" id="lease-detail-slot-${esc(l.lease_id)}"></td></tr>`
+          : '';
+        return `<tr class="${cls.join(' ')}" onclick="toggleLeaseDetail('${esc(l.lease_id)}')" title="点击展开/收起按时间折线">
+          <td>
+            <div><span class="lease-caret">${isExpanded ? '▾' : '▸'}</span><code>${esc(l.lease_id)}</code> ${statusBadge(l.status, l.priority)}</div>
+            <div class="muted" style="padding-left:14px;">${esc(new Date(l.created_at).toLocaleString())}</div>
+          </td>
+          <td>
+            <div><strong>${esc(l.platform_user)}</strong></div>
+            <div class="muted">${esc(l.task_name)}</div>
+          </td>
+          <td>
+            <div><strong>${esc(l.node)}</strong> / ${esc(l.kind)}:[${esc((l.resource_ids || []).join(','))}]</div>
+            <div>${modeBadge(l.share_mode)}</div>
+          </td>
+          <td>${l.sampled_minutes}m <span class="muted">(${l.sample_count})</span></td>
+          <td>${fmtPct(l.vram_occupied_rate_pct)}</td>
+          <td style="color:#4ade80;font-weight:600;">${fmtPct(l.active_compute_rate_pct)}</td>
+          <td style="color:${l.vram_held_idle_rate_pct >= 50 ? '#fbbf24' : 'inherit'};">${fmtPct(l.vram_held_idle_rate_pct)}</td>
+          <td>${fmtPct(l.avg_gpu_util_pct)} / <strong>${l.max_gpu_util_pct}%</strong></td>
+          <td>
+            <div>${fmtPct(l.avg_vram_util_pct)}</div>
+            <div class="muted">${esc(vramPeak)}</div>
+          </td>
+          <td>${efficiencyGradeBadge(l.efficiency_grade)}</td>
+        </tr>${detailRow}`;
+      }).join('');
+
+      for (const l of rows) {
+        if (expandedLeaseIds.has(l.lease_id)) {
+          renderLeaseDetailSlot(l.lease_id);
+        }
+      }
+    }
+
+    initAuthAndLoad();
+    setInterval(() => {
+      if (currentUser && currentUser.is_admin) loadAnalytics();
+    }, 60000);
+  </script>
+</body>
+</html>

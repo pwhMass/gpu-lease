@@ -80,11 +80,11 @@ fn add_user_updates_token_admin_quota_and_webhook_and_bind_persists() {
     let cli = Cli::new();
     assert_eq!(
         cli.json::<Value>(&["add-user", "alice", "--token", "original"]),
-        json!({"ok": true, "platform_user": "alice", "is_admin": false, "max_concurrent": 4})
+        json!({"ok": true, "platform_user": "alice", "is_admin": false, "max_concurrent": 0})
     );
     let user = cli.store().auth_by_token("original").unwrap().unwrap();
     assert!(!user.is_admin);
-    assert_eq!(user.max_concurrent, 4);
+    assert_eq!(user.max_concurrent, 0);
     assert_eq!(user.webhook_url, None);
 
     let webhook = "https://example.invalid/leases";

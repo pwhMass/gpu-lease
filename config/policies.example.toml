@@ -1,0 +1,112 @@
+# gpu-lease 模板化用户策略配置示例（TOML）
+#
+# 启用方式：
+#   gpu-lease-server --policy-file /etc/gpu-lease/policies.toml
+#   或环境变量 GPU_LEASE_POLICY_FILE=/etc/gpu-lease/policies.toml
+#
+# 生效优先级（后者覆盖前者）：
+#   内置默认行为 < [defaults] < [templates.<parent>...] < [templates.<name>] < [users.<platform_user>]
+#
+# 热加载说明：
+#   - 服务端后台 tick 循环会自动检测文件修改并热加载；
+#   - 管理员也可通过 POST /api/admin/policy/reload 立即重载，通过 GET /api/admin/policy 查看状态；
+#   - 若重载时遇到语法/校验错误，服务端会记录警告日志并继续保留上一份有效配置，绝不中断运行中租约。
+
+# 未在 [users] 中显式指定 template 的普通用户默认套用的模板（可选）
+default_template = "normal"
+
+# 全局基础模板：所有模板与用户均从此层继承
+[defaults]
+# 允许申请的优先级列表（大小写不敏感：spot / normal / high）
+allowed_priorities = ["spot", "normal", "high"]
+# 单次申卡时长上限（小时）；0.0 表示不额外限制（仍受全局硬上限 168h 约束）
+max_lease_hours = 0.0
+# 有他人排队时的最低保底收尾加时额度（小时）
+max_contested_renew_hours = 2.0
+# 有他人排队时的按原租期比例加时系数（取 max(保底, 原租期 * 比例)）；0.0 表示纯固定保底
+contested_renew_ratio = 0.25
+# 有他人排队时，若当前持卡 GPU 连续空转达到该秒数，则拦截自动续租（0 表示关闭；绝不强杀正在运行的任务）
+contested_renew_block_idle_secs = 0
+# NORMAL / HIGH 租约宽限期（秒）
+grace_period_secs = 600
+# SPOT 租约到期与被抢占宽限期（秒）
+spot_grace_period_secs = 5
+# 无人排队/无他人临近预约/非空转时，非 Spot 租约到期是否允许软超期
+allow_soft_overrun = true
+# 软超期连续空转自动回收阈值（秒，默认 30 分钟；0 表示禁用）
+soft_overrun_idle_secs = 1800
+# 预约激活后防爽约（No-show）自动回收阈值（秒，默认 30 分钟；0 表示禁用）
+reservation_noshow_secs = 1800
+# 是否允许发起 L2 预约
+allow_reserve = true
+# 单次预约时长上限（小时）；0.0 表示不额外限制（仍受全局硬上限 168h 约束）
+max_reserve_hours = 0.0
+# 非管理员每 7 天自助 HIGH 插队次数上限（0 表示仅管理员可用 HIGH）
+high_weekly_quota = 2
+# 非管理员单次自助 HIGH 最大时长（小时）
+high_max_hours = 6.0
+# 最大并发活跃+排队租约数（取消注释并设为 0 表示不限；保持注释则兼容回退 SQLite users.max_concurrent）
+# max_concurrent = 0
+# 排队等待最大 TTL（小时）
+max_queue_ttl_hours = 168.0
+
+# 闲置推理 / 后台低优服务模板：仅允许 SPOT，禁止预约与软超期
+[templates.spot]
+allowed_priorities = ["spot"]
+allow_reserve = false
+allow_soft_overrun = false
+spot_grace_period_secs = 5
+max_lease_hours = 24.0
+
+# 常规科研用户模板
+[templates.normal]
+allowed_priorities = ["spot", "normal", "high"]
+max_lease_hours = 48.0
+max_reserve_hours = 48.0
+max_contested_renew_hours = 2.0
+contested_renew_ratio = 0.25
+grace_period_secs = 600
+high_weekly_quota = 2
+high_max_hours = 6.0
+
+# 长训任务模板：继承 normal，放宽单次租期与预约时长
+[templates.long_run]
+extends = "normal"
+max_lease_hours = 168.0
+max_reserve_hours = 120.0
+max_contested_renew_hours = 4.0
+
+# 管理员模板：未在 [users] 中显式绑定的管理员账号自动匹配此模板
+[templates.admin]
+allowed_priorities = ["spot", "normal", "high"]
+max_lease_hours = 0.0
+max_reserve_hours = 0.0
+max_concurrent = 0
+allow_reserve = true
+allow_soft_overrun = true
+
+# 用户级绑定与字段微调示例（仅示例占位名）
+[users.idle_llm]
+template = "spot"
+max_concurrent = 2
+
+[users.alice]
+template = "long_run"
+# 在 long_run 基础上单人微调：单次最多 120 小时，每周 3 次自助 HIGH
+max_lease_hours = 120.0
+high_weekly_quota = 3
+
+# 临时提权示例：支持完整 RFC3339 时间戳或日期 "YYYY-MM-DD"（按 UTC+8 当天 23:59:59 过期）
+# 过期后自动无缝回退到 [users.alice] 常驻配置，且绝不截断或强杀已运行中的租约
+[users.alice.temp]
+until = "2026-12-31"
+reason = "deadline sprint temporary quota"
+template = "long_run"
+max_lease_hours = 168.0
+high_weekly_quota = 6
+
+[users.bob]
+template = "normal"
+# 单人微调：限制并发最多 2 个租约，排队 TTL 最长 24 小时
+max_concurrent = 2
+max_queue_ttl_hours = 24.0

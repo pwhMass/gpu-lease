@@ -132,6 +132,8 @@ async fn initializes_accepts_notification_and_answers_ping() {
     assert!(instructions.contains("gpu-lease-wait"));
     assert!(instructions.contains("wait_if_busy"));
     assert!(instructions.contains("resource_release"));
+    assert!(instructions.contains("--max-time"));
+    assert!(instructions.contains("code 28"));
     let initialized = send(
         &app,
         Some(ALICE),
@@ -171,13 +173,32 @@ async fn lists_every_tool_with_object_input_schemas() {
     assert_eq!(
         names,
         [
+            "resource_cancel_reservation",
             "resource_history",
             "resource_overview",
             "resource_release",
             "resource_renew",
-            "resource_request"
+            "resource_request",
+            "resource_reserve"
         ]
     );
+    let req_tool = tools
+        .iter()
+        .find(|t| t["name"] == "resource_request")
+        .unwrap();
+    let wait_desc = req_tool["inputSchema"]["properties"]["wait_if_busy"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(wait_desc.contains("finishing budget of max(2h, 25% of initial duration)"));
+    assert!(!wait_desc.contains("blocks another user's holder renewals"));
+    assert_eq!(
+        req_tool["inputSchema"]["properties"]["queue_ttl_hours"]["default"],
+        json!(24.0)
+    );
+    let ttl_desc = req_tool["inputSchema"]["properties"]["queue_ttl_hours"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(ttl_desc.contains("default 24h, max 168h"));
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert!(tool["description"]
@@ -186,7 +207,10 @@ async fn lists_every_tool_with_object_input_schemas() {
         match tool["name"].as_str().unwrap() {
             "resource_request" => {
                 let props = &tool["inputSchema"]["properties"];
-                assert_eq!(props["priority"]["enum"], json!(["normal", "spot"]));
+                assert_eq!(
+                    props["priority"]["enum"],
+                    json!(["normal", "spot", "high"])
+                );
                 assert_eq!(props["resource_ids"]["items"]["type"], "string");
             }
             "resource_renew" | "resource_release" => {
@@ -415,7 +439,23 @@ async fn mcp_wait_queue_blocks_renewal_promotes_fifo_and_supports_cancel() {
     assert_eq!(b["granted"], false);
     assert_eq!(b["queued"], true);
     assert_eq!(b["lease"]["status"], "QUEUED");
+    assert_eq!(b["queue_position"], 1);
+    assert!(b["estimated_available_at"].as_str().is_some());
+    let b_watch = b["watch_url"].as_str().unwrap();
+    let b_actions = b["next_actions"].as_array().unwrap();
+    assert!(b_actions[0]
+        .as_str()
+        .unwrap()
+        .contains(&format!("curl -sSN \"{b_watch}&mode=stream\"")));
+    assert!(!b_actions[0]
+        .as_str()
+        .unwrap()
+        .contains("Poll resource_overview"));
     let b_id = b["lease"]["lease_id"].as_str().unwrap().to_string();
+    assert!(b_actions[1]
+        .as_str()
+        .unwrap()
+        .contains(&format!("resource_release(lease_id='{b_id}')")));
 
     // Overview shows queued_leases separately from active_leases
     let ov = call(&app, BOB, "resource_overview", json!({"kind":"gpu"})).await;

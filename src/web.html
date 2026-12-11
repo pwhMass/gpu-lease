@@ -77,6 +77,17 @@
       color: #fca5a5;
       border-color: rgba(239, 68, 68, 0.3);
     }
+    .admin-entry-link {
+      font-size: 12px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      background: rgba(168, 85, 247, 0.14);
+      color: #e9d5ff;
+      border: 1px solid rgba(168, 85, 247, 0.45);
+      text-decoration: none;
+      font-weight: 500;
+    }
+    .admin-entry-link:hover { filter: brightness(1.12); border-color: #c084fc; }
     input, select, textarea, button {
       background: var(--card-inner);
       color: var(--text);
@@ -368,6 +379,75 @@
     .toast.ok { border-color: var(--green); }
     .toast.err { border-color: var(--red); background: #261218; }
     @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+
+    /* Admin 顶部独立全宽大横幅入口按钮 */
+    .admin-hero-btn {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      width: 100%;
+      padding: 16px 22px;
+      border-radius: 14px;
+      text-decoration: none;
+      color: #f8fafc;
+      background: linear-gradient(135deg, rgba(37, 99, 235, 0.28), rgba(16, 185, 129, 0.22));
+      border: 1.5px solid rgba(96, 165, 250, 0.72);
+      box-shadow: 0 8px 24px rgba(37, 99, 235, 0.22);
+      transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease, background .15s ease;
+      cursor: pointer;
+    }
+    .admin-hero-btn:hover {
+      transform: translateY(-2px);
+      border-color: #93c5fd;
+      background: linear-gradient(135deg, rgba(37, 99, 235, 0.38), rgba(16, 185, 129, 0.30));
+      box-shadow: 0 12px 30px rgba(37, 99, 235, 0.34);
+    }
+    .admin-hero-left {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .admin-hero-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+    }
+    .admin-hero-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.6px;
+      background: rgba(59, 130, 246, 0.9);
+      color: #fff;
+    }
+    .admin-hero-sub {
+      font-size: 12.5px;
+      color: #cbd5e1;
+    }
+    .admin-hero-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 9px 18px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      background: #2563eb;
+      color: #fff;
+      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.45);
+      white-space: nowrap;
+    }
+    .admin-hero-btn:hover .admin-hero-cta {
+      background: #3b82f6;
+    }
   </style>
 </head>
 <body>
@@ -378,6 +458,7 @@
       <span class="brand-sub">实验室 GPU 共享平台</span>
     </div>
     <div class="auth-bar">
+      <a id="adminAnalyticsLink" href="/admin/analytics" target="_blank" rel="noopener" class="admin-entry-link" style="display:none;">GPU 利用率看板 ↗</a>
       <span id="whoami" class="user-pill">未登录</span>
       <input id="tokenInput" type="password" placeholder="粘贴个人 API Token" style="width:220px" onkeydown="if(event.key==='Enter')saveToken()" />
       <button onclick="saveToken()">连接</button>
@@ -386,6 +467,16 @@
   </header>
 
   <main>
+    <a id="adminAnalyticsBanner" href="/admin/analytics" class="admin-hero-btn" style="display:none;">
+      <div class="admin-hero-left">
+        <div class="admin-hero-title">
+          <span class="admin-hero-badge">ADMIN 专属</span>
+          <span>GPU 利用效率看板</span>
+        </div>
+        <div class="admin-hero-sub">按天 / 周 / 月查看租约分配率、显存占用率、有效算力利用率、显存空占诊断与每段租期明细</div>
+      </div>
+      <span class="admin-hero-cta">打开利用效率看板 →</span>
+    </a>
     <section style="border-color:rgba(96,165,250,0.4);background:linear-gradient(135deg,rgba(59,130,246,0.12),rgba(17,24,39,0.75));padding:14px 18px;">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
         <div>
@@ -447,6 +538,17 @@
       </div>
     </div>
 
+    <section id="bindingSection" style="display:none;padding:12px 18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong style="font-size:13px;">本账号各节点 Linux 映射状态</strong>
+          <span id="bindingSummary" class="muted" style="font-size:12px;"></span>
+        </div>
+        <span class="muted" style="font-size:12px;">若节点本机 Linux 用户名与平台账号不同，请联系管理员绑定，否则守卫将无法匹配租约</span>
+      </div>
+      <div id="bindingList" style="display:flex;flex-wrap:wrap;gap:8px;"></div>
+    </section>
+
     <section>
       <h2>
         <span>GPU 资源总览 <span class="muted" style="font-weight:400;margin-left:6px">点击卡片快速选卡</span></span>
@@ -464,7 +566,7 @@
         <table>
           <thead>
             <tr>
-              <th>ID</th><th>用户</th><th>资源</th><th>模式</th><th>任务</th><th>优先级</th><th>状态</th><th>剩余 / 到期</th><th>操作</th>
+              <th>ID</th><th>用户</th><th>资源</th><th>模式</th><th>任务</th><th>优先级</th><th>状态</th><th>已用 / 剩余</th><th>操作</th>
             </tr>
           </thead>
           <tbody id="leaseTable">
@@ -473,8 +575,9 @@
         </table>
       </div>
       <div id="queueSection" style="display:none;margin-top:14px;">
+        <div id="highConflictBanner" style="display:none;margin-bottom:10px;padding:9px 12px;border-radius:8px;background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.48);color:#fde68a;font-size:12.5px;line-height:1.5;"></div>
         <div class="field-label" style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;">
-          <span>排队等待队列（FIFO · 前任释放自动晋升）</span>
+          <span>排队等待队列（优先级 + FIFO · 前任释放自动晋升）</span>
           <span id="queueCount" class="muted">0 条</span>
         </div>
         <div class="table-wrap">
@@ -487,6 +590,52 @@
             <tbody id="queueTable"></tbody>
           </table>
         </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>
+        <span>未来预约排期 <span class="muted" style="font-weight:400;margin-left:6px">L2 半硬预约 · 柔性避让 + 到点转正 / 转 HIGH 队首（不强杀拖堂）</span></span>
+        <span id="resCount" class="muted">0 条</span>
+      </h2>
+      <div class="table-wrap" style="margin-bottom:12px;">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th><th>用户</th><th>资源</th><th>预约时段</th><th>任务 / 备注</th><th>状态</th><th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="reservationTable">
+            <tr><td colspan="7" class="muted">暂无未来预约排期</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="form-row" style="grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); align-items:end; margin-bottom:0;">
+        <div class="field-group">
+          <label class="field-label" for="resNode">预约节点</label>
+          <select id="resNode"></select>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="resIds">卡号（逗号分隔）</label>
+          <input id="resIds" value="0" placeholder="如 0 或 0,1" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="resStart">开始时间</label>
+          <input id="resStart" type="datetime-local" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="resHours">时长（小时）</label>
+          <input id="resHours" type="number" step="0.5" min="0.5" max="168" value="2" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="resTask">任务名</label>
+          <input id="resTask" value="scheduled-exp" placeholder="任务名称" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="resReason">备注（可选）</label>
+          <input id="resReason" placeholder="如组会前跑完消融" />
+        </div>
+        <button onclick="createReservation()">新建预约</button>
       </div>
     </section>
 
@@ -529,9 +678,10 @@
           </div>
           <div class="field-group">
             <label class="field-label" for="reqPriority">优先级</label>
-            <select id="reqPriority">
+            <select id="reqPriority" onchange="togglePriorityReasonHint()">
               <option value="normal">正常</option>
               <option value="spot">闲置可让出</option>
+              <option value="high">高优插队 (HIGH · 需填理由)</option>
             </select>
           </div>
           <div class="field-group">
@@ -561,8 +711,9 @@
           <span>忙时自动排队（无空闲卡时进入 FIFO 队列，卡释放后自动晋升给我）</span>
         </label>
 
-        <div class="form-row" style="grid-template-columns: minmax(0, 1fr) auto; margin-bottom: 6px;">
+        <div class="form-row" style="grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; margin-bottom: 6px;">
           <input id="reqTask" value="train-exp" placeholder="任务名称（如 finetune-qwen）" />
+          <input id="reqReason" placeholder="申请理由（选 HIGH 时必填，面板全员可见）" maxlength="128" />
           <button onclick="requestLease()" style="padding: 8px 20px;">提交申请</button>
         </div>
 
@@ -686,6 +837,20 @@
       return `剩 ${Math.max(1, remM)}m`;
     }
 
+    function formatElapsed(iso, prefix = '已用') {
+      if (!iso) return `${prefix} 0m`;
+      const ts = new Date(iso).getTime();
+      if (!Number.isFinite(ts)) return `${prefix} 0m`;
+      const diffMs = Math.max(0, Date.now() - ts);
+      const mins = Math.floor(diffMs / 60000);
+      const days = Math.floor(mins / 1440);
+      const hrs = Math.floor((mins % 1440) / 60);
+      const remM = mins % 60;
+      if (days > 0) return `${prefix} ${days}d ${hrs}h`;
+      if (hrs > 0) return `${prefix} ${hrs}h ${remM}m`;
+      return `${prefix} ${mins}m`;
+    }
+
     function shortModelName(model) {
       return String(model || '')
         .replace(/^NVIDIA\s+/i, '')
@@ -775,6 +940,17 @@
       ).join('');
       if (prevHistNode && latestNodes.some(n => n.node === prevHistNode)) {
         histNodeEl.value = prevHistNode;
+      }
+
+      const resNodeEl = document.getElementById('resNode');
+      if (resNodeEl) {
+        const prevResNode = resNodeEl.value;
+        resNodeEl.innerHTML = latestNodes.length
+          ? latestNodes.map(n => `<option value="${esc(n.node)}">${esc(n.node)}</option>`).join('')
+          : '<option value="">暂无节点</option>';
+        if (prevResNode && latestNodes.some(n => n.node === prevResNode)) {
+          resNodeEl.value = prevResNode;
+        }
       }
 
       renderIdPicker();
@@ -975,6 +1151,33 @@
       document.getElementById('statLeases').textContent = `${leases.length}`;
     }
 
+    function renderBindings(user) {
+      const sec = document.getElementById('bindingSection');
+      const listEl = document.getElementById('bindingList');
+      const sumEl = document.getElementById('bindingSummary');
+      const bindings = (user && user.node_bindings) || [];
+      if (!user || !bindings.length) {
+        sec.style.display = 'none';
+        return;
+      }
+      sec.style.display = '';
+      const explicitCount = bindings.filter(b => b.is_explicit).length;
+      sumEl.textContent = explicitCount > 0
+        ? `已显式绑定 ${explicitCount} / ${bindings.length} 台节点`
+        : `共 ${bindings.length} 台节点（当前全部按默认同名映射）`;
+      listEl.innerHTML = bindings.map(b => {
+        const badge = b.is_explicit
+          ? '<span class="badge green">已绑定</span>'
+          : '<span class="badge gray">默认同名</span>';
+        return `<div style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:8px;background:var(--card-inner);border:1px solid var(--border);font-size:12px;">`
+          + `<strong>${esc(b.node)}</strong>`
+          + `<span class="muted">→</span>`
+          + `<code>${esc(b.linux_username)}</code>`
+          + badge
+          + `</div>`;
+      }).join('');
+    }
+
     async function refreshAll() {
       if (!tokenEl.value.trim()) return;
       const whoEl = document.getElementById('whoami');
@@ -982,6 +1185,11 @@
         const meRes = await fetch('/api/me', { headers: headers() });
         if (!meRes.ok) {
           currentUser = null;
+          renderBindings(null);
+          const adminLink = document.getElementById('adminAnalyticsLink');
+          if (adminLink) adminLink.style.display = 'none';
+          const adminBanner = document.getElementById('adminAnalyticsBanner');
+          if (adminBanner) adminBanner.style.display = 'none';
           whoEl.textContent = 'Token 无效 (401)';
           whoEl.className = 'user-pill err';
           return;
@@ -989,17 +1197,25 @@
         currentUser = await meRes.json();
         whoEl.textContent = `${currentUser.platform_user}${currentUser.is_admin ? ' · admin' : ''}`;
         whoEl.className = 'user-pill';
+        const adminLink = document.getElementById('adminAnalyticsLink');
+        if (adminLink) adminLink.style.display = currentUser.is_admin ? '' : 'none';
+        const adminBanner = document.getElementById('adminAnalyticsBanner');
+        if (adminBanner) adminBanner.style.display = currentUser.is_admin ? 'flex' : 'none';
+        renderBindings(currentUser);
 
         const ovRes = await fetch('/api/overview', { headers: headers() });
         const ov = await ovRes.json();
         const nodes = ov.nodes || [];
         const leases = ov.active_leases || [];
         const queued = ov.queued_leases || [];
+        const reservations = ov.reservations || [];
+        const highConflicts = computeHighConflicts(nodes, leases, queued);
         syncSelectors(nodes);
         updateSummary(nodes, leases);
-        renderNodes(nodes);
+        renderNodes(nodes, highConflicts, leases);
         renderLeases(leases);
-        renderQueuedLeases(queued);
+        renderQueuedLeases(queued, highConflicts);
+        renderReservations(reservations);
         await Promise.all([loadHistory(), loadFeedback()]);
         document.getElementById('lastUpdate').textContent = '更新于 ' + new Date().toLocaleTimeString();
       } catch (e) {
@@ -1203,9 +1419,48 @@
       await loadFeedback();
     }
 
-    function renderNodes(nodes) {
+    function computeHighConflicts(nodes, leases, queued) {
+      const byCard = new Map();
+      const addToCard = (key, l) => {
+        if (!byCard.has(key)) byCard.set(key, []);
+        const arr = byCard.get(key);
+        if (!arr.some(x => x.lease_id === l.lease_id)) arr.push(l);
+      };
+      const allHigh = [...(leases || []), ...(queued || [])].filter(l => l.priority === 'HIGH');
+      for (const l of allHigh) {
+        if (l.node && l.resource_ids && l.resource_ids.length) {
+          for (const rid of l.resource_ids) {
+            addToCard(`${l.node}::${l.kind}::${rid}`, l);
+          }
+        } else {
+          for (const n of (nodes || [])) {
+            if (l.node && n.node !== l.node) continue;
+            for (const r of (n.resources || [])) {
+              if (r.kind !== l.kind) continue;
+              addToCard(`${n.node}::${r.kind}::${r.resource_id}`, l);
+            }
+          }
+        }
+      }
+      const conflicts = new Map();
+      for (const [k, arr] of byCard.entries()) {
+        if (arr.length >= 2) conflicts.set(k, arr);
+      }
+      return conflicts;
+    }
+
+    function formatHighConflictText(arr) {
+      const items = arr.map(l => {
+        const why = l.priority_reason || l.task_name || '急单';
+        return `${l.platform_user} (${why})`;
+      });
+      return `多条 HIGH 急单冲突：${items.join('、')}，建议在群里协调顺序`;
+    }
+
+    function renderNodes(nodes, highConflicts, leases) {
       const selNode = document.getElementById('reqNode').value;
       const selChoice = parseTypeChoice(document.getElementById('reqKind').value);
+      const leaseById = new Map((leases || []).map(l => [l.lease_id, l]));
 
       const grid = document.getElementById('gpuGrid');
       const cards = [];
@@ -1241,10 +1496,14 @@
           if (r.active_holders && r.active_holders.length) {
             holderText = r.active_holders.map(h => {
               const mv = h.share_mode === 'SHARED' ? (h.vram_gb ? `共享${h.vram_gb}G` : '共享') : '独占';
-              return `${h.held_by} · ${mv}${h.task_name ? ` (${h.task_name})` : ''}`;
+              const l = leaseById.get(h.lease_id);
+              const elapsed = l ? ` · ${formatElapsed(l.created_at)}` : '';
+              return `${h.held_by} · ${mv}${elapsed}${h.task_name ? ` (${h.task_name})` : ''}`;
             }).join(' / ');
           } else if (r.held_by) {
-            holderText = `${r.held_by}${r.task_name ? ` (${r.task_name})` : ''}`;
+            const l = leaseById.get(r.lease_id);
+            const elapsed = l ? ` · ${formatElapsed(l.created_at)}` : '';
+            holderText = `${r.held_by}${elapsed}${r.task_name ? ` (${r.task_name})` : ''}`;
           } else if (r.telemetry && r.telemetry.processes && r.telemetry.processes.length) {
             holderText = '未登记进程: ' + r.telemetry.processes.map(p =>
               `${p.user || 'pid:' + p.pid} · ${p.process_name} (${formatMib(p.used_mem_mib)})`
@@ -1262,6 +1521,18 @@
               <div class="vram-bar"><div class="vram-fill ${fillCls}" style="width:${pct}%"></div></div>`;
           }
           const onClickAttr = n.online ? `onclick="pinResource('${esc(n.node)}','${esc(r.kind)}','${esc(r.resource_id)}')"` : '';
+          let nextResHtml = '';
+          if (r.upcoming_reservations && r.upcoming_reservations.length) {
+            const nr = r.upcoming_reservations[0];
+            const st = new Date(nr.start_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            const et = new Date(nr.end_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            nextResHtml = `<div class="muted" style="color:#fbbf24;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📅 预约: ${esc(nr.platform_user)} ${esc(st)}–${esc(et)}${nr.task_name ? ` (${esc(nr.task_name)})` : ''}</div>`;
+          }
+          let highConflictHtml = '';
+          const cardConflict = highConflicts && highConflicts.get(`${n.node}::${r.kind}::${r.resource_id}`);
+          if (cardConflict && cardConflict.length >= 2) {
+            highConflictHtml = `<div style="padding:5px 8px;border-radius:6px;background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.45);color:#fde68a;font-size:11.5px;line-height:1.4;">⚠️ ${esc(formatHighConflictText(cardConflict))}</div>`;
+          }
           cards.push(`
             <div class="gpu-card ${cls}" ${onClickAttr}>
               <div class="card-top">
@@ -1271,6 +1542,8 @@
               <div class="muted">${esc(model)} ${esc(vram)} · ${esc(r.topo_group)}</div>
               ${telHtml}
               <div class="muted" style="overflow:hidden;text-overflow:ellipsis;">${esc(holderText)}</div>
+              ${nextResHtml}
+              ${highConflictHtml}
             </div>`);
         }
       }
@@ -1291,14 +1564,23 @@
           <button class="danger sm" onclick="releaseLease('${esc(l.lease_id)}')">释放</button>
         ` : '<span class="muted">仅本人操作</span>';
         const extraTags = [];
+        if (l.priority === 'HIGH') {
+          const prTip = l.priority_reason ? ` · ${esc(l.priority_reason)}` : '';
+          extraTags.push(`<span class="badge b-danger">⚡ HIGH 优先${prTip}</span>`);
+        } else if (l.priority_reason) {
+          extraTags.push(`<span class="muted">理由: ${esc(l.priority_reason)}</span>`);
+        }
+        if (l.soft_overrun) {
+          extraTags.push('<span class="badge b-warn" title="租期已到但当前无人排队且非空转，暂不强停；一旦有人申卡将切 10 分钟宽限期">软超期运行中</span>');
+        }
         if (l.idle_warning) {
-          extraTags.push('<span class="badge warn" title="已持卡超 30 分钟且实机显存/进程为空">疑似空转</span>');
+          extraTags.push('<span class="badge b-warn" title="已连续空转满 10 分钟（实机 0 计算进程且显存 < 512 MiB）">疑似空转</span>');
         }
         if (l.contested_renew_hours && l.contested_renew_hours > 0) {
           const reasonTip = l.renew_reason ? ` · ${esc(l.renew_reason)}` : '';
-          extraTags.push(`<span class="badge warn">排队加时 +${esc(l.contested_renew_hours)}h${reasonTip}</span>`);
+          extraTags.push(`<span class="badge b-warn">排队加时 +${esc(l.contested_renew_hours)}h${reasonTip}</span>`);
         } else if (l.renew_reason) {
-          extraTags.push(`<span class="muted">续租备注: ${esc(l.renew_reason)}</span>`);
+          extraTags.push(`<span class="badge b-warn">续租备注: ${esc(l.renew_reason)}</span>`);
         }
         const extraHtml = extraTags.length ? `<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">${extraTags.join('')}</div>` : '';
         return `
@@ -1311,24 +1593,135 @@
             <td>${priorityText(l.priority)}</td>
             <td>${statusBadge(l.status, l.priority)}</td>
             <td>
-              <div>${esc(formatRemaining(l.expires_at))}</div>
-              <div class="muted">${esc(new Date(l.expires_at).toLocaleTimeString())}</div>
+              <div>${esc(formatElapsed(l.created_at))} · ${esc(formatRemaining(l.expires_at))}</div>
+              <div class="muted">到期 ${esc(new Date(l.expires_at).toLocaleTimeString())}</div>
             </td>
             <td class="btn-row">${actions}</td>
           </tr>`;
       }).join('');
     }
 
-    function renderQueuedLeases(queued) {
+    function reservationStatusBadge(st) {
+      if (st === 'SCHEDULED') return '<span class="badge b-warn">已预约</span>';
+      if (st === 'QUEUED') return '<span class="badge b-spot">HIGH 队首排队</span>';
+      if (st === 'ACTIVATED') return '<span class="badge b-free">已激活</span>';
+      if (st === 'CANCELLED') return '<span class="badge b-rel">已取消</span>';
+      return `<span class="badge b-rel">${esc(st)}</span>`;
+    }
+
+    function renderReservations(reservations) {
+      const tbody = document.getElementById('reservationTable');
+      const countEl = document.getElementById('resCount');
+      const list = reservations || [];
+      if (countEl) countEl.textContent = `${list.length} 条`;
+      if (!tbody) return;
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="muted">暂无未来预约排期</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.map(r => {
+        const canCancel = r.status === 'SCHEDULED'
+          && currentUser
+          && (currentUser.is_admin || currentUser.platform_user === r.platform_user);
+        const actionHtml = canCancel
+          ? `<button class="danger sm" onclick="cancelReservation('${esc(r.reservation_id)}')">取消</button>`
+          : (r.lease_id ? `<span class="muted">租约 <code>${esc(r.lease_id)}</code></span>` : '<span class="muted">—</span>');
+        const startStr = new Date(r.start_at).toLocaleString();
+        const endStr = new Date(r.end_at).toLocaleTimeString();
+        const reasonHtml = r.reason ? `<div class="muted">${esc(r.reason)}</div>` : '';
+        return `
+          <tr>
+            <td><code>${esc(r.reservation_id)}</code></td>
+            <td>${esc(r.platform_user)}</td>
+            <td><strong>${esc(r.node)}</strong> / ${esc(r.kind)}:[${esc((r.resource_ids || []).join(','))}]</td>
+            <td>${esc(startStr)} ~ ${esc(endStr)}</td>
+            <td><div>${esc(r.task_name)}</div>${reasonHtml}</td>
+            <td>${reservationStatusBadge(r.status)}</td>
+            <td>${actionHtml}</td>
+          </tr>`;
+      }).join('');
+    }
+
+    async function createReservation() {
+      const node = document.getElementById('resNode').value;
+      const idsRaw = document.getElementById('resIds').value.trim();
+      const startRaw = document.getElementById('resStart').value;
+      const hours = parseFloat(document.getElementById('resHours').value || '2');
+      const taskName = document.getElementById('resTask').value.trim() || 'scheduled-exp';
+      const reason = document.getElementById('resReason').value.trim();
+      const resourceIds = idsRaw.split(',').map(s => s.trim()).filter(Boolean);
+      if (!node || !resourceIds.length || !startRaw) {
+        toast('请填写预约节点、卡号与开始时间', 'err');
+        return;
+      }
+      const startIso = new Date(startRaw).toISOString();
+      const body = {
+        node,
+        kind: 'gpu',
+        resource_ids: resourceIds,
+        start_at: startIso,
+        hours,
+        task_name: taskName,
+      };
+      if (reason) body.reason = reason;
+      const res = await fetch('/api/reservations', {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast(data.error || '创建预约失败', 'err');
+        return;
+      }
+      toast('预约已创建', 'ok');
+      document.getElementById('resReason').value = '';
+      await refreshAll();
+    }
+
+    async function cancelReservation(id) {
+      const res = await fetch(`/api/reservations/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: headers(),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast(data.error || '取消预约失败', 'err');
+        return;
+      }
+      toast('预约已取消', 'ok');
+      await refreshAll();
+    }
+
+    function renderQueuedLeases(queued, highConflicts) {
       const sec = document.getElementById('queueSection');
       const tbody = document.getElementById('queueTable');
       const countEl = document.getElementById('queueCount');
+      const bannerEl = document.getElementById('highConflictBanner');
       if (!queued || !queued.length) {
         sec.style.display = 'none';
         tbody.innerHTML = '';
+        if (bannerEl) {
+          bannerEl.style.display = 'none';
+          bannerEl.innerHTML = '';
+        }
         return;
       }
       sec.style.display = 'block';
+      if (bannerEl) {
+        if (highConflicts && highConflicts.size > 0) {
+          const lines = [];
+          for (const [k, arr] of highConflicts.entries()) {
+            const [node, kind, rid] = k.split('::');
+            lines.push(`<div>⚠️ <strong>${esc(node)} / ${esc(kind)}#${esc(rid)}</strong>：${esc(formatHighConflictText(arr))}</div>`);
+          }
+          bannerEl.innerHTML = lines.join('');
+          bannerEl.style.display = 'block';
+        } else {
+          bannerEl.style.display = 'none';
+          bannerEl.innerHTML = '';
+        }
+      }
       countEl.textContent = `${queued.length} 条`;
       tbody.innerHTML = queued.map((l, idx) => {
         const canAct = currentUser && (currentUser.is_admin || currentUser.platform_user === l.platform_user);
@@ -1337,6 +1730,14 @@
         const actions = canAct
           ? `<button class="danger sm" onclick="releaseLease('${esc(l.lease_id)}')">取消排队</button>`
           : '<span class="muted">仅本人操作</span>';
+        const qTags = [];
+        if (l.priority === 'HIGH') {
+          const prTip = l.priority_reason ? ` · ${esc(l.priority_reason)}` : '';
+          qTags.push(`<span class="badge b-danger">⚡ HIGH 队首${prTip}</span>`);
+        } else if (l.priority_reason) {
+          qTags.push(`<span class="muted">理由: ${esc(l.priority_reason)}</span>`);
+        }
+        const qTagHtml = qTags.length ? `<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">${qTags.join('')}</div>` : '';
         return `
           <tr>
             <td><strong>#${idx + 1}</strong></td>
@@ -1344,14 +1745,27 @@
             <td>${esc(l.platform_user)}</td>
             <td><strong>${targetNode}</strong> / ${esc(l.kind)}:${targetIds}</td>
             <td>${modeBadge(l.share_mode, l.vram_gb)}</td>
-            <td>${esc(l.task_name)}</td>
+            <td><div>${esc(l.task_name)}</div>${qTagHtml}</td>
             <td>
-              <div>${esc(formatRemaining(l.expires_at))}</div>
-              <div class="muted">${esc(new Date(l.expires_at).toLocaleTimeString())}</div>
+              <div>${esc(formatElapsed(l.created_at, '已等'))} · ${esc(formatRemaining(l.expires_at))}</div>
+              <div class="muted">TTL 截止 ${esc(new Date(l.expires_at).toLocaleTimeString())}</div>
             </td>
             <td class="btn-row">${actions}</td>
           </tr>`;
       }).join('');
+    }
+
+    function togglePriorityReasonHint() {
+      const p = document.getElementById('reqPriority').value;
+      const reasonEl = document.getElementById('reqReason');
+      if (!reasonEl) return;
+      if (p === 'high') {
+        reasonEl.style.borderColor = 'var(--amber)';
+        reasonEl.placeholder = '必填：请写明 HIGH 插队理由（全员透明可见）';
+      } else {
+        reasonEl.style.borderColor = '';
+        reasonEl.placeholder = '申请理由（选 HIGH 时必填，面板全员可见）';
+      }
     }
 
     async function requestLease() {
@@ -1362,6 +1776,7 @@
       const rawVram = document.getElementById('reqVram').value.trim();
       const vramGb = (shareMode === 'shared' && rawVram) ? parseInt(rawVram, 10) : null;
       const labelSelector = choice.model ? { model: choice.model } : {};
+      const reason = (document.getElementById('reqReason')?.value || '').trim();
       const body = {
         kind: choice.kind,
         count: ids ? ids.length : (parseInt(document.getElementById('reqCount').value, 10) || 1),
@@ -1374,6 +1789,7 @@
         preferred_node: node,
         resource_ids: ids,
         wait_if_busy: document.getElementById('reqWaitIfBusy').checked,
+        reason: reason || null,
       };
       const res = await fetch('/api/leases/request', {
         method: 'POST', headers: headers(), body: JSON.stringify(body)
@@ -1426,8 +1842,11 @@
       });
       const data = await res.json();
       if (!res.ok) {
-        if (deltaHours > 0 && data.error && data.error.includes('contested finishing budget is exceeded')) {
-          const reason = prompt('当前有其他同学排队，且已用完 2 小时自动收尾加时额度。\n如确需继续延长（例如实验快收敛或已与排队同学沟通），请填写简短原因后确认：');
+        if (deltaHours > 0 && data.error && (data.error.includes('contested finishing budget is exceeded') || data.error.includes('GPU has been continuously idle'))) {
+          const isIdle = data.error.includes('GPU has been continuously idle');
+          const reason = prompt(isIdle
+            ? '当前有其他同学排队，且检测到该卡已连续空转。\n如确需继续延长，请填写简短原因后确认：'
+            : '当前有其他同学排队，且已用完自动收尾加时额度（max(2h, 原租期×25%)）。\n如确需继续延长（例如实验快收敛或已与排队同学沟通），请填写简短原因后确认：');
           if (!reason || !reason.trim()) {
             toast('已取消超时加时', 'err');
             return;
@@ -1548,6 +1967,15 @@
       }
     }
 
+    (function initResStartDefault() {
+      const el = document.getElementById('resStart');
+      if (el && !el.value) {
+        const d = new Date(Date.now() + 3600 * 1000);
+        d.setMinutes(0, 0, 0);
+        const pad = n => String(n).padStart(2, '0');
+        el.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      }
+    })();
     renderMcpGuide();
     if (tokenEl.value.trim()) refreshAll();
     setInterval(refreshAll, 5000);

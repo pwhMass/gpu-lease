@@ -27,6 +27,8 @@ const MAX_CREATE_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// 门禁实时持有的本机租约快照（由 `gpu-lease-agent` 每次同步刷新）
 #[derive(Debug, Default, Clone)]
 pub struct GuardLeaseSnapshot {
+    /// 当前节点名（用于门禁拒绝报错里明确指出拦截节点）
+    pub node_name: String,
     /// `linux_uid -> (gpu_id -> expires_at)`：按内核 UID 索引并带截止时间，控制面断连后过期租约自动停止签发新容器
     pub allowed_gpus_by_uid: BTreeMap<u32, BTreeMap<String, DateTime<Utc>>>,
     /// `linux_uid -> linux_username`（来自 agent 调谐，兼容 NSS/LDAP）
@@ -62,20 +64,96 @@ pub enum GuardDecision {
     Deny { status_code: u16, message: String },
 }
 
-/// 规范化 Docker API 路径：去掉查询串、折叠多余斜杠，并剥离可选的 `vX.Y` API 版本前缀
-fn split_docker_api_path(target: &str) -> Vec<&str> {
-    let raw_path = target.split('?').next().unwrap_or("");
-    let segs: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_path(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("truncated percent-escape in request target".into());
+            }
+            let Some(hi) = hex_val(bytes[i + 1]) else {
+                return Err("invalid hex digit in percent-escape".into());
+            };
+            let Some(lo) = hex_val(bytes[i + 2]) else {
+                return Err("invalid hex digit in percent-escape".into());
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return Err("NUL byte in request target".into());
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return Err("NUL byte in request target".into());
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "non-UTF-8 byte sequence in request target".into())
+}
+
+/// 规范化 Docker API 路径：剥离 absolute-form scheme+authority、去掉查询串/片段、
+/// 解码 `%XX`、消解 `.` / `..` 与多余斜杠，并剥离可选的 `vX.Y` API 版本前缀
+fn normalize_docker_api_path(target: &str) -> Result<Vec<String>, String> {
+    if target.is_empty() {
+        return Err("empty request target".into());
+    }
+    let without_query = target
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    let raw_path = if without_query == "*" {
+        return Ok(Vec::new());
+    } else if without_query.starts_with('/') {
+        without_query
+    } else if let Some(scheme_pos) = without_query.find("://") {
+        let scheme = &without_query[..scheme_pos];
+        if scheme.is_empty() || scheme.contains('/') {
+            return Err("invalid scheme in request target".into());
+        }
+        let after_scheme = &without_query[scheme_pos + 3..];
+        match after_scheme.find('/') {
+            Some(slash) => &after_scheme[slash..],
+            None => "/",
+        }
+    } else {
+        return Err("request target must be origin-form or absolute-form".into());
+    };
+
+    let decoded = percent_decode_path(raw_path)?;
+    let norm = normalize_unix_path(&decoded);
+    let segs: Vec<String> = norm
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
     match segs.as_slice() {
         [ver, rest @ ..]
             if ver.starts_with('v')
                 && ver.len() > 1
                 && ver[1..].chars().all(|c| c.is_ascii_digit() || c == '.') =>
         {
-            rest.to_vec()
+            Ok(rest.to_vec())
         }
-        _ => segs,
+        _ => Ok(segs),
     }
+}
+
+fn split_docker_api_path(target: &str) -> Vec<String> {
+    normalize_docker_api_path(target).unwrap_or_default()
 }
 
 /// 规范化请求路径后判断是否为 Docker Engine 创建容器接口：`POST /(vX.Y/)?containers/create(?...)`
@@ -83,8 +161,9 @@ pub fn is_container_create_request(method: &str, target: &str) -> bool {
     if !method.eq_ignore_ascii_case("POST") {
         return false;
     }
+    let segs = split_docker_api_path(target);
     matches!(
-        split_docker_api_path(target).as_slice(),
+        segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
         ["containers", "create"]
     )
 }
@@ -94,8 +173,9 @@ pub fn is_container_exec_create_request(method: &str, target: &str) -> bool {
     if !method.eq_ignore_ascii_case("POST") {
         return false;
     }
+    let segs = split_docker_api_path(target);
     matches!(
-        split_docker_api_path(target).as_slice(),
+        segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
         ["containers", id, "exec"] if !id.is_empty()
     )
 }
@@ -106,14 +186,15 @@ pub fn is_container_exec_create_request(method: &str, target: &str) -> bool {
 /// - `POST /(vX.Y/)?exec/{id}/start`
 pub fn is_docker_hijack_request(method: &str, target: &str) -> bool {
     let segs = split_docker_api_path(target);
+    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
     if method.eq_ignore_ascii_case("POST") {
         matches!(
-            segs.as_slice(),
+            refs.as_slice(),
             ["containers", id, "attach"] | ["exec", id, "start"] if !id.is_empty()
         )
     } else if method.eq_ignore_ascii_case("GET") {
         matches!(
-            segs.as_slice(),
+            refs.as_slice(),
             ["containers", id, "attach", "ws"] if !id.is_empty()
         )
     } else {
@@ -224,6 +305,77 @@ fn is_nvidia_or_gpu_device_path(path: &str) -> bool {
     norm.starts_with("/dev/nvidia") || norm == "/dev/dri" || norm.starts_with("/dev/dri/")
 }
 
+fn is_dangerous_device_host_path(norm: &str) -> bool {
+    matches!(norm, "/" | "/dev")
+}
+
+fn push_unique_path(paths: &mut Vec<String>, candidate: String) {
+    if !candidate.is_empty() && !paths.contains(&candidate) {
+        paths.push(candidate);
+    }
+}
+
+/// 将 `HostConfig.Devices[].PathOnHost` 解析为词法规范化路径及宿主机真实/符号链接目标路径集合。
+fn resolve_host_device_paths(path: &str) -> Vec<String> {
+    let norm = normalize_unix_path(path);
+    let mut paths = vec![norm.clone()];
+
+    if let Ok(canon) = std::fs::canonicalize(&norm) {
+        push_unique_path(&mut paths, normalize_unix_path(&canon.to_string_lossy()));
+        return paths;
+    }
+
+    let mut current = PathBuf::from(&norm);
+    for _ in 0..16 {
+        if let Ok(target) = std::fs::read_link(&current) {
+            let next = if target.is_absolute() {
+                target
+            } else {
+                let base = current
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+                match base {
+                    Some(parent) => parent.join(target),
+                    None => target,
+                }
+            };
+            let next_norm = normalize_unix_path(&next.to_string_lossy());
+            let already_seen = paths.contains(&next_norm);
+            push_unique_path(&mut paths, next_norm.clone());
+            if let Ok(canon) = std::fs::canonicalize(&next_norm) {
+                push_unique_path(&mut paths, normalize_unix_path(&canon.to_string_lossy()));
+                break;
+            }
+            if already_seen {
+                break;
+            }
+            current = PathBuf::from(next_norm);
+        } else {
+            let mut suffix_parts = Vec::new();
+            let mut probe = current.as_path();
+            while let Some(name) = probe.file_name() {
+                suffix_parts.push(name.to_os_string());
+                let Some(parent) = probe.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                    break;
+                };
+                if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                    let mut combined = canon_parent;
+                    for part in suffix_parts.iter().rev() {
+                        combined.push(part);
+                    }
+                    push_unique_path(&mut paths, normalize_unix_path(&combined.to_string_lossy()));
+                    break;
+                }
+                probe = parent;
+            }
+            break;
+        }
+    }
+
+    paths
+}
+
 fn parse_nvidia_gpu_index_from_path(path: &str) -> Option<String> {
     let norm = normalize_unix_path(path);
     let suffix = norm.strip_prefix("/dev/nvidia")?;
@@ -234,11 +386,49 @@ fn parse_nvidia_gpu_index_from_path(path: &str) -> Option<String> {
     }
 }
 
-fn is_dangerous_bind_source(src: &str) -> bool {
-    let norm = normalize_unix_path(src);
-    matches!(norm.as_str(), "/" | "/var" | "/var/run" | "/run" | "/dev")
+fn path_exposes_socket(norm_bind: &str, socket_path: &Path) -> bool {
+    let check_target = |target_norm: &str| {
+        if target_norm.is_empty() {
+            return false;
+        }
+        norm_bind == "/"
+            || norm_bind == target_norm
+            || target_norm
+                .strip_prefix(norm_bind)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let raw_norm = normalize_unix_path(&socket_path.to_string_lossy());
+    if check_target(&raw_norm) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(socket_path) {
+        let canon_norm = normalize_unix_path(&canon.to_string_lossy());
+        if check_target(&canon_norm) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_dangerous_normalized_bind(norm: &str, upstream_socket: Option<&Path>) -> bool {
+    matches!(norm, "/" | "/var" | "/var/run" | "/run" | "/dev")
         || norm.ends_with("docker.sock")
-        || is_nvidia_or_gpu_device_path(&norm)
+        || is_nvidia_or_gpu_device_path(norm)
+        || upstream_socket.is_some_and(|sock| path_exposes_socket(norm, sock))
+}
+
+fn is_dangerous_bind_source(src: &str, upstream_socket: Option<&Path>) -> bool {
+    let norm = normalize_unix_path(src);
+    if is_dangerous_normalized_bind(&norm, upstream_socket) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(&norm) {
+        let canon_norm = normalize_unix_path(&canon.to_string_lossy());
+        if is_dangerous_normalized_bind(&canon_norm, upstream_socket) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_nvidia_cgroup_rule(rule: &str) -> bool {
@@ -247,20 +437,26 @@ fn is_nvidia_cgroup_rule(rule: &str) -> bool {
         return false;
     };
     let Some(major_minor) = parts.next() else {
-        return false;
+        return kind.eq_ignore_ascii_case("a");
     };
-    matches!(kind, "c" | "a")
-        && (major_minor.starts_with("195:")
-            || major_minor.starts_with("235:")
-            || major_minor.starts_with("510:")
-            || major_minor == "*:*")
+    if !(kind.eq_ignore_ascii_case("c") || kind.eq_ignore_ascii_case("a")) {
+        return false;
+    }
+    let major = major_minor.split(':').next().unwrap_or("");
+    major == "*"
+        || major
+            .parse::<u32>()
+            .is_ok_and(|m| matches!(m, 195 | 226 | 235 | 510))
 }
 
-fn binds_docker_socket(host_cfg: &Map<String, Value>) -> Result<bool, String> {
+fn binds_docker_socket(
+    host_cfg: &Map<String, Value>,
+    upstream_socket: Option<&Path>,
+) -> Result<bool, String> {
     if let Some(binds) = get_ci(host_cfg, "Binds")?.and_then(Value::as_array) {
         for b in binds.iter().filter_map(Value::as_str) {
             let src = b.split(':').next().unwrap_or("");
-            if is_dangerous_bind_source(src) {
+            if is_dangerous_bind_source(src, upstream_socket) {
                 return Ok(true);
             }
         }
@@ -268,7 +464,7 @@ fn binds_docker_socket(host_cfg: &Map<String, Value>) -> Result<bool, String> {
     if let Some(mounts) = get_ci(host_cfg, "Mounts")?.and_then(Value::as_array) {
         for m in mounts.iter().filter_map(Value::as_object) {
             if let Some(src) = get_ci(m, "Source")?.and_then(Value::as_str) {
-                if is_dangerous_bind_source(src) {
+                if is_dangerous_bind_source(src, upstream_socket) {
                     return Ok(true);
                 }
             }
@@ -314,6 +510,26 @@ pub fn inspect_create_container_request(
     allowed_gpus: Option<&BTreeSet<String>>,
     exempt_uids: &BTreeSet<u32>,
     mode: ReconcileMode,
+) -> GuardDecision {
+    inspect_create_container_request_with_upstream(
+        body,
+        caller_user,
+        caller_uid,
+        allowed_gpus,
+        exempt_uids,
+        mode,
+        None,
+    )
+}
+
+pub fn inspect_create_container_request_with_upstream(
+    body: &[u8],
+    caller_user: &str,
+    caller_uid: u32,
+    allowed_gpus: Option<&BTreeSet<String>>,
+    exempt_uids: &BTreeSet<u32>,
+    mode: ReconcileMode,
+    upstream_socket: Option<&Path>,
 ) -> GuardDecision {
     if caller_uid == 0 || exempt_uids.contains(&caller_uid) {
         return GuardDecision::PassThrough;
@@ -367,7 +583,7 @@ pub fn inspect_create_container_request(
         let is_privileged = get_ci(host_cfg, "Privileged")?
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let has_dangerous_bind = binds_docker_socket(host_cfg)?;
+        let mut has_dangerous_bind = binds_docker_socket(host_cfg, upstream_socket)?;
         let mut has_gpu_req = false;
         if let Some(arr) = get_ci(host_cfg, "DeviceRequests")?.and_then(Value::as_array) {
             for item in arr.iter().filter_map(Value::as_object) {
@@ -379,12 +595,19 @@ pub fn inspect_create_container_request(
         let mut has_nvidia_dev = false;
         if let Some(arr) = get_ci(host_cfg, "Devices")?.and_then(Value::as_array) {
             for d in arr.iter().filter_map(Value::as_object) {
-                if get_ci(d, "PathOnHost")?
+                if let Some(host_path) = get_ci(d, "PathOnHost")?.and_then(Value::as_str) {
+                    for resolved in resolve_host_device_paths(host_path) {
+                        if is_dangerous_device_host_path(&resolved) {
+                            has_dangerous_bind = true;
+                        }
+                        if is_nvidia_or_gpu_device_path(&resolved) {
+                            has_nvidia_dev = true;
+                        }
+                    }
+                }
+                if get_ci(d, "PathInContainer")?
                     .and_then(Value::as_str)
                     .is_some_and(is_nvidia_or_gpu_device_path)
-                    || get_ci(d, "PathInContainer")?
-                        .and_then(Value::as_str)
-                        .is_some_and(is_nvidia_or_gpu_device_path)
                 {
                     has_nvidia_dev = true;
                 }
@@ -457,7 +680,7 @@ pub fn inspect_create_container_request(
         return GuardDecision::Deny {
             status_code: 403,
             message: format!(
-                "gpu-lease: --privileged container is not allowed for non-root user '{caller_user}' on GPU-guarded node"
+                "gpu-lease: denied for linux user '{caller_user}' (uid={caller_uid}): --privileged exposes all host /dev/nvidia* devices and bypasses GPU isolation. For non-GPU networking containers (e.g. 5G core), use --cap-add=NET_ADMIN --device=/dev/net/tun instead"
             ),
         };
     }
@@ -466,7 +689,7 @@ pub fn inspect_create_container_request(
         return GuardDecision::Deny {
             status_code: 403,
             message: format!(
-                "gpu-lease: mounting docker.sock or /dev is not allowed for non-root user '{caller_user}' on GPU-guarded node"
+                "gpu-lease: denied for linux user '{caller_user}' (uid={caller_uid}): mounting docker.sock, /dev, /run, /var, or / is not allowed on a GPU-guarded node; mount only specific non-GPU devices (e.g. --device=/dev/net/tun) or data directories"
             ),
         };
     }
@@ -475,7 +698,7 @@ pub fn inspect_create_container_request(
         return GuardDecision::Deny {
             status_code: 403,
             message: format!(
-                "gpu-lease: custom NVIDIA DeviceCgroupRules are not allowed for user '{caller_user}'; use --gpus with an active lease"
+                "gpu-lease: denied for linux user '{caller_user}' (uid={caller_uid}): custom NVIDIA DeviceCgroupRules are not allowed; use --gpus with an active lease"
             ),
         };
     }
@@ -487,7 +710,7 @@ pub fn inspect_create_container_request(
         return GuardDecision::Deny {
             status_code: 403,
             message: format!(
-                "gpu-lease: user '{caller_user}' has no active GPU lease on this node; please request a lease first"
+                "gpu-lease: denied for linux user '{caller_user}' (uid={caller_uid}): no active GPU lease matched on this node. Request a lease first, or check your Linux account binding on the web panel if your platform username differs from '{caller_user}'"
             ),
         };
     }
@@ -589,33 +812,39 @@ pub fn inspect_create_container_request(
             }
         }
 
-        // 2. 校验 HostConfig.Devices 中的 /dev/nvidia* 与 /dev/dri
+        // 2. 校验 HostConfig.Devices 中的 /dev/nvidia* 与 /dev/dri（含 PathOnHost 宿主机符号链接目标）
         if let Ok(Some(devs_key)) = find_key_ci(host_cfg, "Devices").map(|o| o.map(str::to_string)) {
             if let Some(devs) = host_cfg.get(&devs_key).and_then(Value::as_array) {
                 for dev in devs.iter().filter_map(Value::as_object) {
                     for key in ["PathOnHost", "PathInContainer"] {
                         if let Ok(Some(Value::String(p))) = get_ci(dev, key) {
-                            let norm = normalize_unix_path(p);
-                            if let Some(gpu_idx) = parse_nvidia_gpu_index_from_path(&norm) {
-                                if !allowed_set.contains(gpu_idx.as_str()) {
+                            let candidates = if key == "PathOnHost" {
+                                resolve_host_device_paths(p)
+                            } else {
+                                vec![normalize_unix_path(p)]
+                            };
+                            for norm in candidates {
+                                if let Some(gpu_idx) = parse_nvidia_gpu_index_from_path(&norm) {
+                                    if !allowed_set.contains(gpu_idx.as_str()) {
+                                        return GuardDecision::Deny {
+                                            status_code: 403,
+                                            message: format!(
+                                                "gpu-lease: device '{p}' is not in user '{caller_user}' active lease ({:?})",
+                                                allowed_vec
+                                            ),
+                                        };
+                                    }
+                                } else if norm.starts_with("/dev/nvidia-caps")
+                                    || norm == "/dev/dri"
+                                    || norm.starts_with("/dev/dri/")
+                                {
                                     return GuardDecision::Deny {
                                         status_code: 403,
                                         message: format!(
-                                            "gpu-lease: device '{p}' is not in user '{caller_user}' active lease ({:?})",
-                                            allowed_vec
+                                            "gpu-lease: direct mapping of '{p}' is not allowed for user '{caller_user}'; use --gpus with an active lease"
                                         ),
                                     };
                                 }
-                            } else if norm.starts_with("/dev/nvidia-caps")
-                                || norm == "/dev/dri"
-                                || norm.starts_with("/dev/dri/")
-                            {
-                                return GuardDecision::Deny {
-                                    status_code: 403,
-                                    message: format!(
-                                        "gpu-lease: direct mapping of '{p}' is not allowed for user '{caller_user}'; use --gpus with an active lease"
-                                    ),
-                                };
                             }
                         }
                     }
@@ -634,6 +863,9 @@ pub fn inspect_create_container_request(
         let env_arr = root
             .entry(env_key)
             .or_insert_with(|| Value::Array(Vec::new()));
+        if !env_arr.is_array() {
+            *env_arr = Value::Array(Vec::new());
+        }
         if let Some(arr) = env_arr.as_array_mut() {
             arr.retain(|v| {
                 !v.as_str()
@@ -647,11 +879,15 @@ pub fn inspect_create_container_request(
     }
 
     // 4. 注入不可伪造的 gpu-lease.owner，并显式覆写 gpu-lease.exempt="false"（防止镜像自带 exempt=true 合并生效）
-    let labels_key = find_key_ci(root, "Labels")
-        .ok()
-        .flatten()
-        .unwrap_or("Labels")
-        .to_string();
+    let labels_key = match find_key_ci(root, "Labels") {
+        Ok(opt) => opt.unwrap_or("Labels").to_string(),
+        Err(msg) => {
+            return GuardDecision::Deny {
+                status_code: 400,
+                message: format!("gpu-lease: {msg}"),
+            };
+        }
+    };
     let labels_val = root
         .entry(labels_key)
         .or_insert_with(|| Value::Object(Map::new()));
@@ -740,7 +976,7 @@ pub fn inspect_exec_create_request(
     GuardDecision::Deny {
         status_code: 403,
         message: format!(
-            "gpu-lease: --privileged exec is not allowed for non-root user '{caller_user}' on GPU-guarded node"
+            "gpu-lease: denied for linux user '{caller_user}' (uid={caller_uid}): --privileged exec is not allowed on a GPU-guarded node because it can bypass GPU device isolation"
         ),
     }
 }
@@ -776,11 +1012,99 @@ pub fn read_pid_docker_container_id(pid: u32) -> Option<String> {
     parse_docker_container_id_from_cgroup(&raw)
 }
 
-/// 通过 Docker Unix Socket 查询容器的 `Config.Labels`（零外部 `docker` CLI 依赖）
-pub fn inspect_docker_container_labels(
+/// Docker 容器基础元数据（用于归属穿透与展示）
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DockerContainerMeta {
+    pub name: Option<String>,
+    pub labels: BTreeMap<String, String>,
+    pub mount_sources: Vec<String>,
+}
+
+/// 从路径中提取 `/home/<user>` 里的用户名（支持 `/home/alice` 或 `/home/alice/...`）
+pub fn extract_home_username_from_path(path: &str) -> Option<String> {
+    let norm = normalize_unix_path(path);
+    let rest = norm.strip_prefix("/home/")?;
+    let user = rest.split('/').next()?.trim();
+    if user.is_empty()
+        || user == "."
+        || user == ".."
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(user.to_string())
+}
+
+/// 根据容器元数据推导用于 Web/API 展示的归属标签：
+/// 1. 优先使用 `gpu-lease.owner`（门禁通过内核 SO_PEERCRED 写入的不可伪造标签）
+/// 2. 其次从 `com.docker.compose.project.working_dir` 提取 `/home/<user>`
+/// 3. 其次从宿主机 bind mount 源路径提取 `/home/<user>`
+/// 4. 其次检查宿主机 bind mount 源路径的文件系统非 root 属主（通过 `resolve_path_owner` 回调）
+/// 5. 若均无法识别具体用户，则回退为 `docker:<容器名>` 或 `docker:<id前12位>`，避免误显为 `root`
+pub fn infer_docker_container_display_user<F>(
+    container_id: &str,
+    meta: &DockerContainerMeta,
+    mut resolve_path_owner: F,
+) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let short_tag = meta
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| container_id.chars().take(12).collect());
+
+    let format_with_owner = |owner: &str| {
+        if short_tag.is_empty() {
+            format!("{owner} (docker)")
+        } else {
+            format!("{owner} (docker:{short_tag})")
+        }
+    };
+
+    if let Some(owner) = meta
+        .labels
+        .get(OWNER_LABEL)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return format_with_owner(owner);
+    }
+
+    if let Some(work_dir) = meta.labels.get("com.docker.compose.project.working_dir") {
+        if let Some(user) = extract_home_username_from_path(work_dir) {
+            return format_with_owner(&user);
+        }
+    }
+
+    for src in &meta.mount_sources {
+        if let Some(user) = extract_home_username_from_path(src) {
+            return format_with_owner(&user);
+        }
+    }
+
+    for src in &meta.mount_sources {
+        if let Some(user) = resolve_path_owner(src) {
+            let trimmed = user.trim();
+            if !trimmed.is_empty() && trimmed != "root" {
+                return format_with_owner(trimmed);
+            }
+        }
+    }
+
+    format!("docker:{short_tag}")
+}
+
+/// 通过 Docker Unix Socket 查询容器的名称、标签与宿主机挂载源路径（零外部 `docker` CLI 依赖）
+pub fn inspect_docker_container_meta(
     docker_socket: &Path,
     container_id: &str,
-) -> Option<BTreeMap<String, String>> {
+) -> Option<DockerContainerMeta> {
     let mut stream = StdUnixStream::connect(docker_socket).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -792,14 +1116,59 @@ pub fn inspect_docker_container_labels(
     stream.read_to_end(&mut resp).ok()?;
     let body = extract_http_body(&resp)?;
     let parsed: Value = serde_json::from_slice(&body).ok()?;
-    let labels = parsed.get("Config")?.get("Labels")?.as_object()?;
-    let mut out = BTreeMap::new();
-    for (k, v) in labels {
-        if let Some(s) = v.as_str() {
-            out.insert(k.clone(), s.to_string());
+
+    let name = parsed
+        .get("Name")
+        .and_then(Value::as_str)
+        .map(|s| s.trim_start_matches('/').trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut labels = BTreeMap::new();
+    if let Some(obj) = parsed
+        .get("Config")
+        .and_then(|c| c.get("Labels"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                labels.insert(k.clone(), s.to_string());
+            }
         }
     }
-    Some(out)
+
+    let mut mount_sources = Vec::new();
+    if let Some(mounts) = parsed.get("Mounts").and_then(Value::as_array) {
+        for m in mounts {
+            let is_bind = m
+                .get("Type")
+                .and_then(Value::as_str)
+                .is_none_or(|t| t.eq_ignore_ascii_case("bind"));
+            if is_bind {
+                if let Some(src) = m
+                    .get("Source")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    mount_sources.push(src.to_string());
+                }
+            }
+        }
+    }
+
+    Some(DockerContainerMeta {
+        name,
+        labels,
+        mount_sources,
+    })
+}
+
+/// 通过 Docker Unix Socket 查询容器的 `Config.Labels`（零外部 `docker` CLI 依赖）
+pub fn inspect_docker_container_labels(
+    docker_socket: &Path,
+    container_id: &str,
+) -> Option<BTreeMap<String, String>> {
+    inspect_docker_container_meta(docker_socket, container_id).map(|m| m.labels)
 }
 
 /// 通过 Docker Unix Socket 优雅停止指定容器（`POST /containers/{id}/stop?t=<timeout>`）
@@ -810,10 +1179,11 @@ pub fn stop_docker_container(
 ) -> Result<()> {
     let mut stream = StdUnixStream::connect(docker_socket)
         .with_context(|| format!("connect docker socket {}", docker_socket.display()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs + 10)));
+    let clamped_timeout = timeout_secs.clamp(1, 300);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(clamped_timeout.saturating_add(10))));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let req = format!(
-        "POST /containers/{container_id}/stop?t={timeout_secs} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST /containers/{container_id}/stop?t={clamped_timeout} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes())?;
     let mut resp = Vec::new();
@@ -975,6 +1345,18 @@ async fn handle_proxy_client(
     let method = req_parts.next().unwrap_or("");
     let target = req_parts.next().unwrap_or("");
 
+    if let Err(err_msg) = normalize_docker_api_path(target) {
+        if mode == ReconcileMode::Enforce {
+            write_docker_error(
+                &mut client,
+                400,
+                &format!("gpu-lease: invalid Docker API request target: {err_msg}"),
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
     let allow_upgrade = is_docker_hijack_request(method, target);
     let mut content_length: Option<usize> = None;
     let mut duplicate_cl = false;
@@ -1018,22 +1400,24 @@ async fn handle_proxy_client(
         };
 
         let now = Utc::now();
-        let (allowed_gpus, exempt_uids) = {
+        let (allowed_gpus, exempt_uids, node_name) = {
             let guard = state.read().unwrap_or_else(|e| e.into_inner());
             let active = guard.active_gpus_for_uid(caller_uid, now);
             (
                 if active.is_empty() { None } else { Some(active) },
                 guard.exempt_uids.clone(),
+                guard.node_name.clone(),
             )
         };
 
-        let decision = inspect_create_container_request(
+        let decision = inspect_create_container_request_with_upstream(
             &body_bytes,
             &caller_user,
             caller_uid,
             allowed_gpus.as_ref(),
             &exempt_uids,
             mode,
+            Some(upstream_socket),
         );
 
         let forward_body = match decision {
@@ -1051,9 +1435,11 @@ async fn handle_proxy_client(
                 status_code,
                 message,
             } => {
+                let message = format_node_error(&node_name, &message);
                 warn!(
                     user = %caller_user,
                     uid = caller_uid,
+                    node = %node_name,
                     reason = %message,
                     "docker-guard: denied container create"
                 );
@@ -1086,9 +1472,9 @@ async fn handle_proxy_client(
             return Ok(());
         };
 
-        let exempt_uids = {
+        let (exempt_uids, node_name) = {
             let guard = state.read().unwrap_or_else(|e| e.into_inner());
-            guard.exempt_uids.clone()
+            (guard.exempt_uids.clone(), guard.node_name.clone())
         };
 
         if let GuardDecision::Deny {
@@ -1096,9 +1482,11 @@ async fn handle_proxy_client(
             message,
         } = inspect_exec_create_request(&body_bytes, &caller_user, caller_uid, &exempt_uids, mode)
         {
+            let message = format_node_error(&node_name, &message);
             warn!(
                 user = %caller_user,
                 uid = caller_uid,
+                node = %node_name,
                 reason = %message,
                 "docker-guard: denied container exec create"
             );
@@ -1298,6 +1686,17 @@ async fn read_request_body(
         }
     } else {
         Ok(Some(raw_body))
+    }
+}
+
+fn format_node_error(node_name: &str, message: &str) -> String {
+    if node_name.is_empty() {
+        return message.to_string();
+    }
+    if let Some(rest) = message.strip_prefix("gpu-lease:") {
+        format!("gpu-lease[{node_name}]:{rest}")
+    } else {
+        format!("gpu-lease[{node_name}]: {message}")
     }
 }
 
@@ -1871,5 +2270,615 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&resp).contains("404 Not Found"));
         assert!(String::from_utf8_lossy(&resp).ends_with("not found"));
+    }
+
+    #[test]
+    fn test_infer_docker_container_display_user_priority_and_fallbacks() {
+        let cid = "70368231d234dfdaf3b72525ade88391123605360ab01af5edf14b7ecf9d21f3";
+
+        // 1. gpu-lease.owner takes top priority
+        let mut labels = BTreeMap::new();
+        labels.insert(OWNER_LABEL.into(), "peng".into());
+        labels.insert(
+            "com.docker.compose.project.working_dir".into(),
+            "/home/other/proj".into(),
+        );
+        let meta = DockerContainerMeta {
+            name: Some("qwen-serve".into()),
+            labels,
+            mount_sources: vec!["/home/daos-2/models".into()],
+        };
+        assert_eq!(
+            infer_docker_container_display_user(cid, &meta, |_| None),
+            "peng (docker:qwen-serve)"
+        );
+
+        // 2. compose working_dir /home/<user>
+        let mut compose_labels = BTreeMap::new();
+        compose_labels.insert(
+            "com.docker.compose.project.working_dir".into(),
+            "/home/rintazero/exp/vllm".into(),
+        );
+        let meta = DockerContainerMeta {
+            name: Some("exp-vllm".into()),
+            labels: compose_labels,
+            mount_sources: vec!["/data/models".into()],
+        };
+        assert_eq!(
+            infer_docker_container_display_user(cid, &meta, |_| None),
+            "rintazero (docker:exp-vllm)"
+        );
+
+        // 3. bind mount /home/<user>
+        let meta = DockerContainerMeta {
+            name: Some("llmnf-vllm".into()),
+            labels: BTreeMap::new(),
+            mount_sources: vec!["/home/daos-2/sinf6g/models".into()],
+        };
+        assert_eq!(
+            infer_docker_container_display_user(cid, &meta, |_| None),
+            "daos-2 (docker:llmnf-vllm)"
+        );
+
+        // 4. bind mount non-root filesystem owner fallback (ignores root)
+        let meta = DockerContainerMeta {
+            name: Some("custom-vllm".into()),
+            labels: BTreeMap::new(),
+            mount_sources: vec!["/data/shared".into(), "/data/alice-models".into()],
+        };
+        assert_eq!(
+            infer_docker_container_display_user(cid, &meta, |p| match p {
+                "/data/shared" => Some("root".into()),
+                "/data/alice-models" => Some("alice".into()),
+                _ => None,
+            }),
+            "alice (docker:custom-vllm)"
+        );
+
+        // 5. fallback to docker:<name> when only root-owned non-home mount exists
+        let meta = DockerContainerMeta {
+            name: Some("aiof-b-vllm".into()),
+            labels: BTreeMap::new(),
+            mount_sources: vec!["/data/models".into()],
+        };
+        assert_eq!(
+            infer_docker_container_display_user(cid, &meta, |_| Some("root".into())),
+            "docker:aiof-b-vllm"
+        );
+
+        // 6. fallback to short container id when name is absent
+        let meta = DockerContainerMeta::default();
+        assert_eq!(
+            infer_docker_container_display_user(cid, &meta, |_| None),
+            "docker:70368231d234"
+        );
+    }
+
+    #[test]
+    fn test_non_gpu_5gc_net_admin_and_tun_passes_through() {
+        let body = br#"{
+            "Image": "open5gs/upf:latest",
+            "HostConfig": {
+                "Privileged": false,
+                "CapAdd": ["NET_ADMIN", "NET_RAW"],
+                "Devices": [
+                    {
+                        "PathOnHost": "/dev/net/tun",
+                        "PathInContainer": "/dev/net/tun",
+                        "CgroupPermissions": "rwm"
+                    }
+                ],
+                "Sysctls": {"net.ipv4.ip_forward": "1"}
+            }
+        }"#;
+        let decision = inspect_create_container_request(
+            body,
+            "alice",
+            1001,
+            None,
+            &BTreeSet::new(),
+            ReconcileMode::Enforce,
+        );
+        assert_eq!(decision, GuardDecision::PassThrough);
+    }
+
+    #[test]
+    fn test_privileged_and_no_lease_deny_messages_explain_reason_and_remediation() {
+        let priv_body = br#"{"Image":"open5gs/upf","HostConfig":{"Privileged":true}}"#;
+        match inspect_create_container_request(
+            priv_body,
+            "alice",
+            1001,
+            None,
+            &BTreeSet::new(),
+            ReconcileMode::Enforce,
+        ) {
+            GuardDecision::Deny {
+                status_code,
+                message,
+            } => {
+                assert_eq!(status_code, 403);
+                assert!(message.contains("uid=1001"));
+                assert!(message.contains("NET_ADMIN"));
+                assert!(message.contains("/dev/net/tun"));
+            }
+            other => panic!("expected Deny for privileged container, got {other:?}"),
+        }
+
+        let gpu_body = br#"{"Image":"pytorch","HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":-1,"Capabilities":[["gpu"]]}]}}"#;
+        match inspect_create_container_request(
+            gpu_body,
+            "alice",
+            1001,
+            None,
+            &BTreeSet::new(),
+            ReconcileMode::Enforce,
+        ) {
+            GuardDecision::Deny {
+                status_code,
+                message,
+            } => {
+                assert_eq!(status_code, 403);
+                assert!(message.contains("uid=1001"));
+                assert!(message.contains("Linux account binding"));
+                let with_node = format_node_error("gpu-node-3", &message);
+                assert!(with_node.starts_with("gpu-lease[gpu-node-3]:"));
+            }
+            other => panic!("expected Deny for unleased GPU container, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_legacy_nvidia_runtime_null_env_injects_visible_devices() {
+        let body = br#"{"Env": null, "HostConfig": {"Runtime": "nvidia"}}"#;
+        let allowed = BTreeSet::from(["1".to_string()]);
+        match inspect_create_container_request(
+            body,
+            "alice",
+            1001,
+            Some(&allowed),
+            &BTreeSet::new(),
+            ReconcileMode::Enforce,
+        ) {
+            GuardDecision::Rewrite(rewritten) => {
+                let v: Value = serde_json::from_slice(&rewritten).expect("valid rewritten JSON");
+                let env = v["Env"].as_array().expect("Env should be normalized to array");
+                assert!(
+                    env.iter()
+                        .any(|item| item.as_str() == Some("NVIDIA_VISIBLE_DEVICES=1")),
+                    "expected NVIDIA_VISIBLE_DEVICES=1 in rewritten Env, got {env:?}"
+                );
+                assert_eq!(v["Labels"][OWNER_LABEL], "alice");
+                assert_eq!(v["Labels"][EXEMPT_LABEL], "false");
+            }
+            other => panic!("expected Rewrite for legacy nvidia runtime with Env: null, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_docker_api_path_normalization_blocks_encoding_dot_and_absolute_form_bypass() {
+        assert!(is_container_create_request("POST", "/containers/%63reate"));
+        assert!(is_container_create_request(
+            "POST",
+            "/v1.45/containers/%63reate?name=demo"
+        ));
+        assert!(is_container_create_request(
+            "POST",
+            "http://localhost/containers/create"
+        ));
+        assert!(is_container_create_request(
+            "POST",
+            "http://docker/v1.45/foo/../containers/%63reate"
+        ));
+        assert!(is_container_create_request(
+            "POST",
+            "/containers/create%2f..%2fcreate"
+        ));
+        assert!(is_container_create_request(
+            "POST",
+            "/containers/x://y/../../create"
+        ));
+        assert!(is_container_exec_create_request(
+            "POST",
+            "/containers/abc123/%65xec"
+        ));
+        assert!(is_container_exec_create_request(
+            "POST",
+            "/v1.45/containers/abc123/x://y/../../exec"
+        ));
+        assert!(is_container_exec_create_request(
+            "POST",
+            "http://localhost/v1.45/containers/abc123/./exec"
+        ));
+        assert!(normalize_docker_api_path("/containers/%ZZreate").is_err());
+        assert!(normalize_docker_api_path("/containers/abc%00/exec").is_err());
+        assert!(normalize_docker_api_path("containers/create").is_err());
+    }
+
+    #[test]
+    fn test_major_wildcard_device_cgroup_rules_denied_while_tun_allowed() {
+        for rule in [
+            "c *:0 rwm",
+            "c *:255 rwm",
+            "a *:0 rwm",
+            "C * rwm",
+            "c 0195:* rwm",
+            "c 0235:0 rwm",
+            "c 0510:* rwm",
+            "c 226:* rwm",
+            "a",
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "Image": "ubuntu",
+                "HostConfig": {
+                    "DeviceCgroupRules": [rule]
+                }
+            }))
+            .unwrap();
+            match inspect_create_container_request(
+                &body,
+                "alice",
+                1001,
+                None,
+                &BTreeSet::new(),
+                ReconcileMode::Enforce,
+            ) {
+                GuardDecision::Deny { status_code, .. } => assert_eq!(status_code, 403),
+                other => panic!("expected Deny for wildcard rule `{rule}`, got {other:?}"),
+            }
+        }
+
+        // Legitimate non-GPU device rule (e.g. /dev/net/tun for 5GC) must still pass through
+        let tun_body = br#"{"Image":"open5gs/upf","HostConfig":{"DeviceCgroupRules":["c 10:200 rwm"]}}"#;
+        assert_eq!(
+            inspect_create_container_request(
+                tun_body,
+                "alice",
+                1001,
+                None,
+                &BTreeSet::new(),
+                ReconcileMode::Enforce,
+            ),
+            GuardDecision::PassThrough
+        );
+    }
+
+    #[test]
+    fn test_custom_upstream_socket_and_ancestor_bind_mounts_denied() {
+        let custom_sock = Path::new("/run/gpu-lease/dockerd-real.sock");
+        for bind in [
+            "/run/gpu-lease/dockerd-real.sock:/var/run/docker.sock",
+            "/run/gpu-lease:/host-sock",
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "Image": "alpine",
+                "HostConfig": { "Binds": [bind] }
+            }))
+            .unwrap();
+            match inspect_create_container_request_with_upstream(
+                &body,
+                "alice",
+                1001,
+                None,
+                &BTreeSet::new(),
+                ReconcileMode::Enforce,
+                Some(custom_sock),
+            ) {
+                GuardDecision::Deny { status_code, .. } => assert_eq!(status_code, 403),
+                other => panic!("expected Deny for bind `{bind}`, got {other:?}"),
+            }
+        }
+
+        // Symlinked host directory pointing to upstream socket dir must also be denied
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "gpu-lease-guard-symlink-test-{}",
+            std::process::id()
+        ));
+        let real_dir = tmp_dir.join("real-sock-dir");
+        let link_dir = tmp_dir.join("link-sock-dir");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let sock_file = real_dir.join("dockerd-real.sock");
+        std::fs::write(&sock_file, b"").unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let symlink_body = serde_json::to_vec(&serde_json::json!({
+            "Image": "alpine",
+            "HostConfig": { "Binds": [format!("{}:/host-sock", link_dir.display())] }
+        }))
+        .unwrap();
+        let decision = inspect_create_container_request_with_upstream(
+            &symlink_body,
+            "alice",
+            1001,
+            None,
+            &BTreeSet::new(),
+            ReconcileMode::Enforce,
+            Some(&sock_file),
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        match decision {
+            GuardDecision::Deny { status_code, .. } => assert_eq!(status_code, 403),
+            other => panic!("expected Deny for symlinked upstream socket dir, got {other:?}"),
+        }
+
+        // Unrelated host bind mount must still pass through
+        let benign = br#"{"Image":"alpine","HostConfig":{"Binds":["/tmp/workdir:/work"]}}"#;
+        assert_eq!(
+            inspect_create_container_request_with_upstream(
+                benign,
+                "alice",
+                1001,
+                None,
+                &BTreeSet::new(),
+                ReconcileMode::Enforce,
+                Some(custom_sock),
+            ),
+            GuardDecision::PassThrough
+        );
+    }
+
+    #[test]
+    fn test_host_devices_directory_and_symlink_bypass_denied() {
+        let gpu0_lease: BTreeSet<String> = ["0".to_string()].into_iter().collect();
+
+        // 1. Direct --device=/dev and --device=/ denied even with an active GPU lease
+        for host_dev in ["/dev", "/dev/", "/"] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "Image": "ubuntu",
+                "HostConfig": {
+                    "Devices": [{
+                        "PathOnHost": host_dev,
+                        "PathInContainer": "/hostdev",
+                        "CgroupPermissions": "rwm"
+                    }]
+                }
+            }))
+            .unwrap();
+            for allowed in [None, Some(&gpu0_lease)] {
+                match inspect_create_container_request(
+                    &body,
+                    "alice",
+                    1001,
+                    allowed,
+                    &BTreeSet::new(),
+                    ReconcileMode::Enforce,
+                ) {
+                    GuardDecision::Deny { status_code, .. } => assert_eq!(status_code, 403),
+                    other => panic!("expected 403 for device `{host_dev}`, got {other:?}"),
+                }
+            }
+        }
+
+        // 2. Host symlinks to /dev and /dev/nvidia1
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "gpu-lease-guard-dev-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let dev_link = tmp_dir.join("dev-link");
+        let gpu1_link = tmp_dir.join("g1");
+        let gpu1_rel_link = tmp_dir.join("g1-rel");
+        std::os::unix::fs::symlink("/dev", &dev_link).unwrap();
+        std::os::unix::fs::symlink("/dev/nvidia1", &gpu1_link).unwrap();
+        std::os::unix::fs::symlink("g1", &gpu1_rel_link).unwrap();
+
+        // Symlink to /dev denied even with GPU-0 lease
+        let dev_link_body = serde_json::to_vec(&serde_json::json!({
+            "Image": "ubuntu",
+            "HostConfig": {
+                "Devices": [{
+                    "PathOnHost": dev_link.to_string_lossy(),
+                    "PathInContainer": "/dev/mydev",
+                    "CgroupPermissions": "rwm"
+                }]
+            }
+        }))
+        .unwrap();
+        let dev_link_decision = inspect_create_container_request(
+            &dev_link_body,
+            "alice",
+            1001,
+            Some(&gpu0_lease),
+            &BTreeSet::new(),
+            ReconcileMode::Enforce,
+        );
+
+        // Symlink to /dev/nvidia1 with disguised PathInContainer="/dev/mygpu" denied when no lease
+        let disguised_body = serde_json::to_vec(&serde_json::json!({
+            "Image": "ubuntu",
+            "HostConfig": {
+                "Devices": [{
+                    "PathOnHost": gpu1_link.to_string_lossy(),
+                    "PathInContainer": "/dev/mygpu",
+                    "CgroupPermissions": "rwm"
+                }]
+            }
+        }))
+        .unwrap();
+        let disguised_no_lease = inspect_create_container_request(
+            &disguised_body,
+            "alice",
+            1001,
+            None,
+            &BTreeSet::new(),
+            ReconcileMode::Enforce,
+        );
+
+        // Symlink to /dev/nvidia1 with PathInContainer="/dev/nvidia0" denied on GPU-0-only lease
+        let spoof_gpu0_body = serde_json::to_vec(&serde_json::json!({
+            "Image": "ubuntu",
+            "HostConfig": {
+                "Devices": [{
+                    "PathOnHost": gpu1_link.to_string_lossy(),
+                    "PathInContainer": "/dev/nvidia0",
+                    "CgroupPermissions": "rwm"
+                }]
+            }
+        }))
+        .unwrap();
+        let spoof_gpu0_decision = inspect_create_container_request(
+            &spoof_gpu0_body,
+            "alice",
+            1001,
+            Some(&gpu0_lease),
+            &BTreeSet::new(),
+            ReconcileMode::Enforce,
+        );
+
+        // Relative symlink chain g1-rel -> g1 -> /dev/nvidia1 also denied on GPU-0-only lease
+        let rel_chain_body = serde_json::to_vec(&serde_json::json!({
+            "Image": "ubuntu",
+            "HostConfig": {
+                "Devices": [{
+                    "PathOnHost": gpu1_rel_link.to_string_lossy(),
+                    "PathInContainer": "/dev/nvidia0",
+                    "CgroupPermissions": "rwm"
+                }]
+            }
+        }))
+        .unwrap();
+        let rel_chain_decision = inspect_create_container_request(
+            &rel_chain_body,
+            "alice",
+            1001,
+            Some(&gpu0_lease),
+            &BTreeSet::new(),
+            ReconcileMode::Enforce,
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        match dev_link_decision {
+            GuardDecision::Deny { status_code, .. } => assert_eq!(status_code, 403),
+            other => panic!("expected 403 for symlink to /dev, got {other:?}"),
+        }
+        match disguised_no_lease {
+            GuardDecision::Deny { status_code, .. } => assert_eq!(status_code, 403),
+            other => panic!("expected 403 for symlink to /dev/nvidia1 without lease, got {other:?}"),
+        }
+        match spoof_gpu0_decision {
+            GuardDecision::Deny { status_code, .. } => assert_eq!(status_code, 403),
+            other => panic!("expected 403 for symlink to /dev/nvidia1 on GPU-0 lease, got {other:?}"),
+        }
+        match rel_chain_decision {
+            GuardDecision::Deny { status_code, .. } => assert_eq!(status_code, 403),
+            other => panic!("expected 403 for relative symlink chain to /dev/nvidia1, got {other:?}"),
+        }
+
+        // 3. Legitimate non-GPU device (/dev/net/tun) must still pass through
+        let tun_body = serde_json::to_vec(&serde_json::json!({
+            "Image": "open5gs/upf",
+            "HostConfig": {
+                "Devices": [{
+                    "PathOnHost": "/dev/net/tun",
+                    "PathInContainer": "/dev/net/tun",
+                    "CgroupPermissions": "rwm"
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            inspect_create_container_request(
+                &tun_body,
+                "alice",
+                1001,
+                None,
+                &BTreeSet::new(),
+                ReconcileMode::Enforce,
+            ),
+            GuardDecision::PassThrough
+        );
+    }
+
+    #[test]
+    fn test_conflicting_case_variant_labels_denied_with_400() {
+        let gpu0_lease: BTreeSet<String> = ["0".to_string()].into_iter().collect();
+
+        for payload in [
+            serde_json::json!({
+                "Image": "pytorch/pytorch",
+                "Labels": {},
+                "labels": {
+                    "gpu-lease.exempt": "true",
+                    "gpu-lease.owner": "bob"
+                },
+                "HostConfig": {
+                    "DeviceRequests": [
+                        {"Driver": "nvidia", "Count": 1, "Capabilities": [["gpu"]]}
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "Image": "pytorch/pytorch",
+                "LABELS": {},
+                "labels": {
+                    "gpu-lease.exempt": "true"
+                },
+                "HostConfig": {
+                    "DeviceRequests": [
+                        {"Driver": "nvidia", "Count": 1, "Capabilities": [["gpu"]]}
+                    ]
+                }
+            }),
+        ] {
+            let body = serde_json::to_vec(&payload).unwrap();
+            match inspect_create_container_request(
+                &body,
+                "alice",
+                1001,
+                Some(&gpu0_lease),
+                &BTreeSet::new(),
+                ReconcileMode::Enforce,
+            ) {
+                GuardDecision::Deny {
+                    status_code,
+                    message,
+                } => {
+                    assert_eq!(status_code, 400);
+                    assert!(
+                        message.contains("conflicting JSON keys")
+                            && message.contains("for field 'Labels'"),
+                        "unexpected deny message: {message}"
+                    );
+                }
+                other => panic!("expected 400 for conflicting Labels keys, got {other:?}"),
+            }
+        }
+
+        // Single lowercase "labels" key remains supported and still gets owner/exempt enforced
+        let single_lower_body = serde_json::to_vec(&serde_json::json!({
+            "Image": "pytorch/pytorch",
+            "labels": {
+                "gpu-lease.exempt": "true",
+                "gpu-lease.owner": "bob",
+                "app": "train"
+            },
+            "HostConfig": {
+                "DeviceRequests": [
+                    {"Driver": "nvidia", "Count": 1, "Capabilities": [["gpu"]]}
+                ]
+            }
+        }))
+        .unwrap();
+        match inspect_create_container_request(
+            &single_lower_body,
+            "alice",
+            1001,
+            Some(&gpu0_lease),
+            &BTreeSet::new(),
+            ReconcileMode::Enforce,
+        ) {
+            GuardDecision::Rewrite(bytes) => {
+                let rewritten: Value = serde_json::from_slice(&bytes).unwrap();
+                let labels = rewritten["labels"].as_object().unwrap();
+                assert_eq!(labels.get("gpu-lease.exempt").and_then(Value::as_str), Some("false"));
+                assert_eq!(labels.get("gpu-lease.owner").and_then(Value::as_str), Some("alice"));
+                assert_eq!(labels.get("app").and_then(Value::as_str), Some("train"));
+                assert!(rewritten.get("Labels").is_none());
+            }
+            other => panic!("expected Rewrite for single lowercase labels key, got {other:?}"),
+        }
     }
 }

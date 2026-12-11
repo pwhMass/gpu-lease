@@ -31,7 +31,7 @@ enum Cmd {
         token: String,
         #[arg(long, default_value_t = false)]
         admin: bool,
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 0)]
         max_concurrent: usize,
         #[arg(long)]
         webhook_url: Option<String>,
